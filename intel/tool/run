@@ -1,0 +1,46 @@
+#!/bin/bash
+# Minimal Intel compatibility launcher. No modification of native Steam or existing
+# prefixes outside the explicit STEAM_COMPAT_DATA_PATH supplied for this launch.
+set -euo pipefail
+TOOL="$(cd "$(dirname "$0")" && pwd -P)"
+RUNTIME="$TOOL/runtime"
+WINE="$RUNTIME/bin/wine"
+SERVER="$RUNTIME/bin/wineserver"
+verb="${1:-}"
+if [ "$#" -gt 0 ]; then shift; fi
+case "$verb" in
+    getcompatpath)
+        printf '%s\n' "${STEAM_COMPAT_DATA_PATH:?missing Steam compatibility data path}"
+        exit 0 ;;
+    run|waitforexitandrun) ;;
+    *) echo "Unsupported compatibility verb: $verb" >&2; exit 64 ;;
+esac
+test -x "$WINE"
+test -x "$SERVER"
+test "$#" -gt 0
+: "${STEAM_COMPAT_DATA_PATH:?missing Steam compatibility data path}"
+case "$STEAM_COMPAT_DATA_PATH" in /*) ;; *) echo "Expected absolute compatibility data path" >&2; exit 64;; esac
+export WINEPREFIX="$STEAM_COMPAT_DATA_PATH/pfx"
+export WINEARCH=win64
+export WINELOADER="$WINE"
+export WINESERVER="$SERVER"
+export PATH="$RUNTIME/bin:$PATH"
+export CX_ACTIVE_GRAPHICS_BACKEND=wined3d
+export WINEMSYNC="${WINEMSYNC:-0}"
+export WINEDEBUG="${WINEDEBUG:-err+all,fixme-all}"
+mkdir -p "$STEAM_COMPAT_DATA_PATH"
+# Refuse to take over an existing prefix created by another compatibility tool.
+marker="$STEAM_COMPAT_DATA_PATH/.steamplay-intel"
+if [ -e "$WINEPREFIX" ] && [ ! -f "$marker" ]; then
+    echo "Refusing to modify existing unmarked prefix: $WINEPREFIX" >&2
+    exit 65
+fi
+if [ ! -f "$marker" ]; then
+    printf '%s\n' 'steamplay-intel-v1' > "$marker"
+fi
+# Do not install Windows Steam. The native Steam bridge is a separate integration
+# milestone; until it is validated, the launcher executes the given Windows PE.
+if [ "$verb" = waitforexitandrun ] && [ -d "$WINEPREFIX" ]; then
+    "$SERVER" -w
+fi
+exec "$WINE" "$@"
