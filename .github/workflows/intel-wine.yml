@@ -97,14 +97,34 @@ jobs:
         with:
           path: build/deps
           key: ${{ steps.deps-cache.outputs.cache-primary-key }}
+      - uses: actions/cache/restore@v4
+        id: wine-install-cache
+        with:
+          path: |
+            build/wine-install
+          key: intel-cloud-wine-install-v1-${{ steps.toolchain.outputs.id }}-${{ hashFiles('scripts/build-wine.sh', 'scripts/build-deps.sh', 'scripts/prepare-wine-src.sh', 'scripts/fetch-steam-sources.sh', 'patches/**', '.gitmodules') }}
       - name: Build native Wine and WoW64
         id: wine-build
+        if: steps.wine-install-cache.outputs.cache-hit != 'true'
         shell: bash
         run: |
           set -euo pipefail
           bash scripts/build-wine.sh 2>&1 | tee build/logs/wine.log
-          lipo -verify_arch x86_64 build/wine-install/lib/wine/x86_64-unix/wine
+      - name: Verify native Wine installation
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -x build/wine-install/bin/wine
+          /usr/bin/lipo build/wine-install/bin/wine -verify_arch x86_64
           build/wine-install/bin/wine --version
+          test -s build/wine-install/lib/wine/i386-windows/ntdll.dll
+          test -s build/wine-install/lib/wine/x86_64-windows/ntdll.dll
+          test -s build/wine-install/lib/wine/x86_64-unix/lsteamclient.so
+      - uses: actions/cache/save@v4
+        if: steps.wine-install-cache.outputs.cache-hit != 'true'
+        with:
+          path: build/wine-install
+          key: ${{ steps.wine-install-cache.outputs.cache-primary-key }}
       - uses: actions/cache/save@v4
         if: ${{ !cancelled() && steps.wine-build.outcome != 'skipped' && steps.compiler-cache.outputs.cache-primary-key != '' && hashFiles('build/ccache/**') != '' }}
         with:
