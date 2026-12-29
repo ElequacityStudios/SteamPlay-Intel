@@ -16,6 +16,16 @@
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
+#include <mach-o/dyld.h>
+#include <limits.h>
+#include <errno.h>
+#include <sys/types.h>
+
+/* Inspect Darwin code signing status; never change kernel policy. */
+extern int csops(pid_t pid, unsigned int ops, void *useraddr, size_t usersize);
+#define NP_CS_HARD 0x00000100u
+#define NP_CS_KILL 0x00000200u
+#define NP_CS_RUNTIME 0x00010000u
 
 extern uintptr_t np_rtti_vptr(const struct mach_header_64 *, intptr_t,
                               uintptr_t, size_t, const char *);
@@ -107,12 +117,30 @@ static void *worker(void *unused) {
     if (np_await_image("steamclient.dylib", 60000, &client, &slide, NULL, 0)) {
         NP_WARN("INTEL_LIVE_CLIENT_NOT_LOADED"); return NULL;
     }
+    NP_LOG("INTEL_LIVE_CLIENT_IMAGE_FOUND");
     void *site = NULL;
     if (np_intel_gate_validate(client, slide, &np_profile_tool_lookup, &site) ||
         np_find_section(client, slide, "__TEXT", "__text", &code, &code_size)) {
         NP_ERR("INTEL_LIVE_PROFILE_MISMATCH"); return NULL;
     }
     lookup_tool = (lookup_fn)site;
+    NP_LOG("INTEL_LIVE_PROFILE_VALIDATED");
+    uint32_t flags = 0;
+    if (csops(getpid(), 0, &flags, sizeof(flags)) != 0) {
+        NP_ERR("INTEL_LIVE_CODESIGN_STATUS_UNAVAILABLE errno=%d", errno);
+        return NULL;
+    }
+    NP_LOG("INTEL_LIVE_CODESIGN_FLAGS=0x%08x", flags);
+    const char *probe = getenv("STEAMPLAY_INTEL_PROBE_ONLY");
+    if (probe && strcmp(probe, "1") == 0) {
+        NP_LOG("INTEL_LIVE_READONLY_PROBE_OK");
+        return NULL;
+    }
+    if (flags & (NP_CS_HARD | NP_CS_KILL | NP_CS_RUNTIME)) {
+        NP_WARN("INTEL_LIVE_HOOKS_BLOCKED_BY_SIGNING_POLICY");
+        return NULL;
+    }
+    NP_LOG("INTEL_LIVE_PRE_GATE_HOOK");
     if (np_intel_gate_install(client, slide)) {
         NP_ERR("INTEL_LIVE_GATE_INSTALL_FAILED"); return NULL;
     }
@@ -139,7 +167,26 @@ static void start_trial(void) {
         strcmp(getprogname(), "steam_osx")) return;
     np_log_file = fopen(path, "a");
     if (np_log_file) setlinebuf(np_log_file);
-    NP_LOG("INTEL_LIVE_LIBRARY_LOADED");
+    NP_LOG("INTEL_LIVE_LIBRARY_LOADED pid=%d", getpid());
+    /* Allow the bootstrapper to relaunch the canonical client, but start
+       hooks only in that client and stop propagating our library to helpers. */
+    const char *expected = getenv("STEAMPLAY_INTEL_ACTIVE_EXE");
+    char executable[PATH_MAX], actual[PATH_MAX], canonical[PATH_MAX];
+    uint32_t cap = sizeof(executable);
+    if (!expected || _NSGetExecutablePath(executable, &cap) != 0 ||
+        !realpath(executable, actual) || !realpath(expected, canonical)) {
+        NP_ERR("INTEL_LIVE_EXECUTABLE_PATH_UNKNOWN");
+        return;
+    }
+    if (strcmp(actual, canonical) != 0) {
+        NP_LOG("INTEL_LIVE_BOOTSTRAP_ONLY");
+        return;
+    }
+    if (unsetenv("DYLD_INSERT_LIBRARIES") != 0) {
+        NP_ERR("INTEL_LIVE_CHILD_ENV_CLEANUP_FAILED");
+        return;
+    }
+    NP_LOG("INTEL_LIVE_CHILD_INSERT_REMOVED");
     pthread_t thread;
     if (!pthread_create(&thread, NULL, worker, NULL)) pthread_detach(thread);
     else NP_ERR("INTEL_LIVE_THREAD_FAILED");

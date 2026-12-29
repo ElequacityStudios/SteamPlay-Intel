@@ -93,9 +93,4 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          log="$HOME/Library/Application Support/SteamPlay-Intel/live-trial/trial.log"
-          if [ -f "$log" ]; then
-            grep -oE 'INTEL_LIVE_[A-Z_]+' "$log" | sort | uniq -c || true
-          else
-            echo "No trial log; the trial has not started."
-          fi
+          python3 scripts/inspect-intel-live-trial.py
