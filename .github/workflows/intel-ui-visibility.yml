@@ -1,0 +1,33 @@
+name: Intel Steam UI visibility trial
+on:
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: Audit or apply only the UI visibility changes; restore reverses them
+        type: choice
+        required: true
+        default: apply
+        options:
+          - audit
+          - apply
+          - restore
+permissions:
+  contents: read
+jobs:
+  ui:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.actor == github.repository_owner
+    runs-on: [self-hosted, macOS, X64, intel-macos]
+    timeout-minutes: 10
+    env:
+      PATH: /opt/local/bin:/opt/local/sbin:/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/bin
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Test or modify only SteamUI visibility gates
+        shell: bash
+        env:
+          UI_OPERATION: ${{ inputs.operation }}
+        run: |
+          set -euo pipefail
+          python3 scripts/intel-ui-visibility.py "$UI_OPERATION"
