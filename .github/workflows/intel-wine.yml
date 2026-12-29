@@ -18,38 +18,98 @@ jobs:
     timeout-minutes: 180
     env:
       HOMEBREW_NO_AUTO_UPDATE: '1'
+      CCACHE_MAXSIZE: '1G'
     steps:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
           persist-credentials: false
+      - name: Identify toolchain for cache keys
+        id: toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "id=$( { sw_vers -buildVersion; clang --version; xcrun --show-sdk-version; } | shasum -a 256 | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v4
+        id: brew-cache
+        with:
+          path: ~/Library/Caches/Homebrew/downloads
+          key: intel-brew-v1-${{ steps.toolchain.outputs.id }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            intel-brew-v1-${{ steps.toolchain.outputs.id }}-
       - name: Install build tools
         shell: bash
         run: |
           set -euo pipefail
           test "$(uname -m)" = x86_64
-          brew install meson nasm ccache mingw-w64 bison flex
+          missing=()
+          for formula in meson nasm ccache mingw-w64 bison flex; do
+            brew list --versions "$formula" >/dev/null 2>&1 || missing+=("$formula")
+          done
+          if [ -n "${missing[*]:-}" ]; then brew install "${missing[@]}"; fi
           echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
           echo "$(brew --prefix flex)/bin" >> "$GITHUB_PATH"
           df -h .
+      - uses: actions/cache/save@v4
+        if: steps.brew-cache.outputs.cache-hit != 'true'
+        with:
+          path: ~/Library/Caches/Homebrew/downloads
+          key: ${{ steps.brew-cache.outputs.cache-primary-key }}
+      - uses: actions/cache/restore@v4
+        id: downloads-cache
+        with:
+          path: downloads
+          key: intel-downloads-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            intel-downloads-v1-
+      - uses: actions/cache/restore@v4
+        id: deps-cache
+        with:
+          path: build/deps
+          key: intel-deps-v1-${{ steps.toolchain.outputs.id }}-${{ hashFiles('scripts/build-deps.sh', 'scripts/prepare-wine-src.sh') }}
+      - uses: actions/cache/restore@v4
+        id: compiler-cache
+        with:
+          path: build/ccache
+          key: intel-ccache-v1-${{ steps.toolchain.outputs.id }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            intel-ccache-v1-${{ steps.toolchain.outputs.id }}-
       - name: Prepare pinned Wine sources
+        id: prepare
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p build/logs
           bash scripts/prepare-wine-src.sh 2>&1 | tee build/logs/prepare.log
       - name: Build native x86_64 dependencies
+        if: steps.deps-cache.outputs.cache-hit != 'true'
         shell: bash
         run: |
           set -euo pipefail
           bash scripts/build-deps.sh 2>&1 | tee build/logs/deps.log
+      - uses: actions/cache/save@v4
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' && steps.downloads-cache.outputs.cache-hit != 'true' }}
+        with:
+          path: downloads
+          key: ${{ steps.downloads-cache.outputs.cache-primary-key }}
+      - uses: actions/cache/save@v4
+        if: steps.deps-cache.outputs.cache-hit != 'true'
+        with:
+          path: build/deps
+          key: ${{ steps.deps-cache.outputs.cache-primary-key }}
       - name: Build native Wine and WoW64
+        id: wine-build
         shell: bash
         run: |
           set -euo pipefail
           bash scripts/build-wine.sh 2>&1 | tee build/logs/wine.log
           lipo -verify_arch x86_64 build/wine-install/lib/wine/x86_64-unix/wine
           build/wine-install/bin/wine --version
+      - uses: actions/cache/save@v4
+        if: ${{ !cancelled() && steps.wine-build.outcome != 'skipped' && steps.compiler-cache.outputs.cache-primary-key != '' && hashFiles('build/ccache/**') != '' }}
+        with:
+          path: build/ccache
+          key: ${{ steps.compiler-cache.outputs.cache-primary-key }}
       - name: Compile Steam shim
         shell: bash
         run: |
