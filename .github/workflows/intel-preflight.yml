@@ -9,14 +9,14 @@ permissions:
   contents: read
 jobs:
   preflight:
-    runs-on: [self-hosted, macOS, X64, intel-macos]
+    runs-on: macos-26-intel
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
           persist-credentials: false
-      - name: Native toolchain and Steam architecture
+      - name: Native toolchain and optional Steam architecture
         shell: bash
         run: |
           set -euo pipefail
@@ -29,11 +29,13 @@ jobs:
           printf 'int main(void){return 0;}\n' > "$RUNNER_TEMP/steamplay-intel-probe.c"
           clang -arch x86_64 "$RUNNER_TEMP/steamplay-intel-probe.c" -o "$RUNNER_TEMP/steamplay-intel-probe"
           "$RUNNER_TEMP/steamplay-intel-probe"
-          port version
+          if command -v port >/dev/null; then port version; fi
+          if command -v brew >/dev/null; then brew --version; fi
           for tool in git cmake ninja meson pkg-config bison flex ccache nasm autoconf swiftc; do
             command -v "$tool" || echo "::warning::Missing $tool"
           done
-          port installed | grep -Ei 'mingw|llvm|lld|freetype|bison|flex|nasm|ccache' || true
+          if command -v brew >/dev/null; then brew list --versions; fi
+          df -h .
           for root in /Applications/Steam.app "$HOME/Library/Application Support/Steam/Steam.AppBundle/Steam"; do
             if [ -d "$root" ]; then
               find "$root" -type f \( -name steam_osx -o -name steamclient.dylib -o -name steamui.dylib \) -print0 |
