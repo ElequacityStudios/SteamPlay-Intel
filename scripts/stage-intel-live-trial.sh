@@ -20,9 +20,12 @@ fi
 tmp="$(mktemp -d "$SUP/.stage.XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
 app="$tmp/SteamPlay-Intel Trial.app"
-/usr/bin/ditto "$SRC" "$app"
+# Strip resource forks and extended attributes from the trial copy only.
+/usr/bin/ditto --norsrc --noextattr "$SRC" "$app"
+/usr/bin/xattr -cr "$app"
 lib="$tmp/libsteamplay-intel-live.dylib"
 cp "$ROOT/build/webui/libsteamplay-intel-live.dylib" "$lib"
+/usr/bin/xattr -c "$lib"
 /usr/bin/codesign -f -s - "$lib"
 /usr/bin/codesign -f -s - "$app/Contents/MacOS/steam_osx"
 /usr/bin/codesign -f -s - "$app"
