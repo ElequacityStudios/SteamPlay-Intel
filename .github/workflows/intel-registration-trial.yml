@@ -1,0 +1,68 @@
+name: Intel Steam registration trial
+on:
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: Stage the test tool, inspect Steam logs, or move the tool out of Steam's scan directory
+        type: choice
+        required: true
+        default: stage
+        options:
+          - stage
+          - inspect
+          - remove
+permissions:
+  contents: read
+jobs:
+  tool:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.actor == github.repository_owner
+    runs-on: [self-hosted, macOS, X64, intel-macos]
+    timeout-minutes: 30
+    env:
+      PATH: /opt/local/bin:/opt/local/sbin:/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/bin
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - name: Identify toolchain for cache keys
+        if: inputs.operation == 'stage'
+        id: toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "id=$( { sw_vers -buildVersion; clang --version; xcrun --show-sdk-version; } | shasum -a 256 | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v4
+        if: inputs.operation == 'stage'
+        with:
+          path: build/wine-install
+          key: intel-local-wine-install-v1-${{ steps.toolchain.outputs.id }}-${{ hashFiles('scripts/build-wine.sh', 'scripts/build-deps.sh', 'scripts/prepare-wine-src.sh', 'scripts/fetch-steam-sources.sh', 'patches/**', '.gitmodules') }}
+          fail-on-cache-miss: true
+      - uses: actions/cache/restore@v4
+        id: shim
+        if: inputs.operation == 'stage'
+        with:
+          path: build/bridge/steam.exe
+          key: intel-local-shim-v1-${{ steps.toolchain.outputs.id }}-${{ hashFiles('scripts/build-steam-shim.sh', 'scripts/fetch-steam-sources.sh', '.gitmodules') }}
+      - name: Build Steam shim if necessary
+        if: inputs.operation == 'stage' && steps.shim.outputs.cache-hit != 'true'
+        shell: bash
+        run: bash scripts/build-steam-shim.sh
+      - uses: actions/cache/save@v4
+        if: steps.shim.outputs.cache-hit != 'true'
+        with:
+          path: build/bridge/steam.exe
+          key: ${{ steps.shim.outputs.cache-primary-key }}
+      - name: Assemble local Steam compatibility tool
+        if: inputs.operation == 'stage'
+        shell: bash
+        run: bash scripts/assemble-intel-tool.sh
+      - name: Verify launcher protocol and both Windows architectures
+        if: inputs.operation == 'stage'
+        shell: bash
+        run: bash tests/intel-tool-launch.sh
+      - name: Perform explicitly selected registration trial operation
+        shell: bash
+        env:
+          TRIAL_OPERATION: ${{ inputs.operation }}
+        run: bash scripts/intel-registration-trial.sh "$TRIAL_OPERATION"
