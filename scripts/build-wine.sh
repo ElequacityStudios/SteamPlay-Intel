@@ -54,6 +54,13 @@ for f in "$SRC"/nls/*.nls; do ln -sf "$f" "$TOOLS/nls/${f##*/}"; done
 fi
 
 mkdir -p "$BUILD"
+# Native build tools (such as tools/sfnt2fon/sfnt2fon) resolve the same
+# @loader_path/../.. rpath as installed Wine, but here it leads to BUILD.
+# Expose the private dylibs there without embedding any absolute rpaths.
+for lib in "$DEPS"/lib/*.dylib; do
+    [ -e "$lib" ] || { echo "missing dependency library: $lib" >&2; exit 1; }
+    ln -sfn "$lib" "$BUILD/${lib##*/}"
+done
 cd "$BUILD"
 
 if [ ! -f Makefile ] || [ "${1:-}" = "--reconfigure" ]; then
@@ -98,7 +105,12 @@ grep -E '#define SONAME_LIB(FREETYPE|GNUTLS|SDL2|VULKAN) ' include/config.h
 make -j"$JOBS"
 rm -rf "$INSTALL"
 make install-lib
+# Populate the runtime library directory before testing the installed loader.
+# The assembly step also bundles these libraries for distribution.
+mkdir -p "$INSTALL/lib"
+cp -a "$DEPS"/lib/*.dylib "$INSTALL/lib/"
 # install-lib installs the loader only as lib/wine/x86_64-unix/wine (what NotProton's run
 # script calls); give bin/ the usual name too.
+mkdir -p "$INSTALL/bin"
 ln -sf ../lib/wine/x86_64-unix/wine "$INSTALL/bin/wine"
 "$INSTALL/bin/wine" --version
