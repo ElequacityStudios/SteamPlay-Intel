@@ -3,12 +3,13 @@ on:
   workflow_dispatch:
     inputs:
       operation:
-        description: Install into normal Steam, restore originals, or inspect status
+        description: Install, repair with temporary client-update pin, restore, or inspect
         type: choice
         required: true
         default: install
         options:
           - install
+          - repair-pin-client
           - restore
           - status
 permissions:

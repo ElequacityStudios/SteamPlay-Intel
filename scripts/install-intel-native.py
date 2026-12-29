@@ -3,7 +3,8 @@
 
 Only the Steam bootstrapper, active client executable, and bootstrapper's
 LaunchServices metadata/signature are changed. All changed files are backed
-up, and global macOS security policy and Steam update settings stay intact.
+up, and global macOS security policy stays intact. The optional repair-pin-client
+operation temporarily inhibits Steam client updates, with a backed-up config.
 """
 import argparse
 import hashlib
@@ -13,6 +14,7 @@ from pathlib import Path
 import plistlib
 import shutil
 import stat
+import struct
 import subprocess
 import tempfile
 
@@ -30,6 +32,9 @@ ACTIVE = STEAM / "Steam.AppBundle/Steam/Contents/MacOS/steam_osx"
 PLIST = APP / "Contents/Info.plist"
 BOOT = APP / "Contents/MacOS/steam_osx"
 SEAL = APP / "Contents/_CodeSignature/CodeResources"
+CFG = STEAM / "steam.cfg"
+UI = ACTIVE.parent / "steamui/chunk~5ad53110ba.js"
+UI_STATE = SUP / "ui-visibility-trial"
 LSREGISTER = Path("/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister")
 
 def run(*args, **kwargs):
@@ -75,7 +80,7 @@ def save_manifest(data):
     tmp.write_text(json.dumps(data, indent=2))
     os.replace(tmp, MANIFEST)
 
-def restore():
+def restore(archive_changed=False):
     stopped()
     if not MANIFEST.is_file():
         print("No native installation record.")
@@ -85,6 +90,11 @@ def restore():
     for item in info:
         if item["original"] is not None and sha(BACKUP / item["backup"]) != item["original"]:
             raise RuntimeError("Backup checksum mismatch; no files restored.")
+    # Never mix old bootstrapper files with an externally updated bundle.
+    for item in info:
+        target = Path(item["path"])
+        if target in (PLIST, BOOT, SEAL) and sha(target) not in (item["original"], item["patched"]):
+            raise RuntimeError("Outer Steam bundle changed externally; backups preserved. No files restored.")
     conflicts = False
     for item in reversed(info):
         target = Path(item["path"])
@@ -102,15 +112,119 @@ def restore():
         print("INTEL_NATIVE_RESTORED", target.name)
     refresh()
     if conflicts:
-        print("Steam has externally changed some files. Backups retained; inspect before reinstalling.")
-        raise SystemExit(1)
+        print("Steam has externally changed some files. Newer files were not overwritten.")
+        if not archive_changed:
+            raise SystemExit(1)
     # Retain exact original backups, but allow a future installation.
     archived = Path(tempfile.mkdtemp(prefix=".native-restored.", dir=SUP))
     os.replace(STATE, archived / "native-install")
     print("INTEL_NATIVE_RESTORE_OK")
 
-def install():
+def verify_current_profile():
+    """Require the actual x86_64 text fingerprints used by the compiled library."""
+    expected = {
+        0x934a6: "f4969c15615736b314048b0007ff9e8263293f6f8d2400cc7210c1337dd16033",
+        0x93694: "609193ff0cc252c1a05da6cf79a5590bd359d0930efa89842e53fd1bc37bb820",
+        0x93b60: "712d0749a394416768c9b2fc1d5a119c8cad09754afbd0ac1777e97b41a3234f",
+        0x9323c: "0b5a35514f5b0c48d50ef776e2776ff0b813e3651808b4cb31be3e9745b96ff3",
+        0xb65728: "764a7a6b323957809d674fb5bc94855a4791852bdb6b9661eb2186e976e7bd5e",
+        0x94208: "bc60c6f1ac670a1147495f234a98ff2c6e26814ffc9c31ff047457a54b67b4e2",
+        0x68257c: "791fe99172aa09f7632ce1949b05cf04c3ce7e404e7520d049dcc3fe37b8eeaa",
+    }
+    source = ACTIVE.parent / "steamclient.dylib"
+    with tempfile.TemporaryDirectory(prefix="intel-profile-") as td:
+        thin = Path(td) / "steamclient"
+        archs = subprocess.check_output(["/usr/bin/lipo", str(source), "-archs"], text=True).split()
+        if archs == ["x86_64"]:
+            raw = source.read_bytes()
+        else:
+            run("/usr/bin/lipo", source, "-thin", "x86_64", "-output", thin)
+            raw = thin.read_bytes()
+    magic, cpu, _, _, ncmds, size, _, _ = struct.unpack_from("<8I", raw)
+    if magic != 0xfeedfacf or cpu != 0x01000007 or size + 32 > len(raw):
+        raise RuntimeError("Unexpected Intel Mach-O.")
+    pos = 32
+    text = None
+    for _ in range(ncmds):
+        cmd, length = struct.unpack_from("<II", raw, pos)
+        if length < 8 or pos + length > 32 + size:
+            raise RuntimeError("Invalid Mach-O command.")
+        if cmd == 0x19 and length >= 72:
+            _, _, name, vm, _, off, filesize, _, _, _, _ = struct.unpack_from("<II16sQQQQIIII", raw, pos)
+            if name.rstrip(b"\0") == b"__TEXT":
+                text = (off, filesize)
+        pos += length
+    if text is None:
+        raise RuntimeError("No text segment.")
+    off, size = text
+    for relative, digest in expected.items():
+        if relative + 64 > size or off + relative + 64 > len(raw) or hashlib.sha256(raw[off+relative:off+relative+64]).hexdigest() != digest:
+            raise RuntimeError("Steam client build changed. Regenerate Intel backend before installing; no new files changed.")
+    print("INTEL_NATIVE_PROFILE_STILL_MATCHES")
+
+def ui_repair_bytes():
+    """Recreate only the exact previously audited UI asset."""
+    expected = "507db07fded9662e992e7329aa06e4a1ae1a8d2f7c2b4ac98c5ee01831460e43"
+    current = sha(UI)
+    manifest = UI_STATE / "manifest.json"
+    if not manifest.is_file():
+        raise RuntimeError("Previous UI audit backup missing; run UI audit first.")
+    records = [item for item in json.loads(manifest.read_text())
+               if Path(item["path"]) == UI and item["original_sha"] == expected]
+    if len(records) != 1:
+        raise RuntimeError("Previously audited UI asset cannot be verified.")
+    item = records[0]
+    original = UI_STATE / item["backup"]
+    if sha(original) != expected:
+        raise RuntimeError("UI backup checksum mismatch.")
+    if current == item["patched_sha"]:
+        print("INTEL_NATIVE_UI_ALREADY_PATCHED")
+        return None
+    if current != expected:
+        raise RuntimeError("SteamUI build changed; run the UI audit rather than overwriting the new asset.")
+    raw = original.read_bytes()
+    anchors = [
+        (b"gt()&&o.push({title:A(" + b"\x60#AppProperties_CompatibilityPage\x60),route:Z.AppProperties.Compatibility()", 2),
+        (b"Compatibility:{visible:t&&gt(),title:A(" + b"\x60#Settings_Page_Compatibility\x60)", 1),
+        (b"function wAr(e){return gt()?(0,Y.jsxs)(Ja,{label:A(" + b"\x60#Settings_SteamPlay_SteamPlay\x60)", 1),
+    ]
+    patched = raw
+    for anchor, count in anchors:
+        if patched.count(anchor) != count:
+            raise RuntimeError("Unexpected UI gate count.")
+        patched = patched.replace(anchor, anchor.replace(b"gt()", b"true", 1))
+    if hashlib.sha256(patched).hexdigest() != item["patched_sha"]:
+        raise RuntimeError("Recreated UI differs from the previously tested patch.")
+    return patched
+
+def staged_config():
+    # Upstream NotProton uses InhibitUpdateOnLaunch. InhibitAll is additionally
+    # needed for this trial because Steam is repairing its existing files.
+    # Preserve unrelated settings; the original config is in the transaction.
+    original = CFG.read_bytes() if sha(CFG) is not None else b""
+    keys = {b"bootstrapperinhibitupdateonlaunch", b"bootstrapperinhibitall"}
+    lines = [line for line in original.splitlines(keepends=True)
+             if line.split(b"=", 1)[0].strip().lower() not in keys]
+    raw = b"".join(lines)
+    if raw and not raw.endswith(b"\n"):
+        raw += b"\n"
+    return raw + b"BootStrapperInhibitUpdateOnLaunch=enable\nBootStrapperInhibitAll=enable\n"
+
+def repair():
     stopped()
+    verify_current_profile()
+    ui_repair_bytes()
+    if MANIFEST.is_file():
+        restore(archive_changed=True)
+    elif STATE.exists():
+        raise RuntimeError("Incomplete native-install state; backups preserved.")
+    install(pin=True)
+
+def install(pin=False):
+    stopped()
+    if pin:
+        verify_current_profile()
+        ui_bytes = ui_repair_bytes()
     if STATE.exists():
         raise RuntimeError("Native installation state already exists. Restore first.")
     if (SUP / "live-trial/canonical-signing-backup").exists():
@@ -167,6 +281,19 @@ def install():
         staged_seal = app / "Contents/_CodeSignature/CodeResources"
         changes = [(PLIST, staged_plist), (BOOT, staged_boot),
                    (SEAL, staged_seal), (ACTIVE, client)]
+        if pin:
+            cfg = tmp / "steam.cfg"
+            cfg.write_bytes(staged_config())
+            if CFG.is_file():
+                os.chmod(cfg, stat.S_IMODE(CFG.stat().st_mode))
+            # Write the client-update setting before installing the patched
+            # executable/UI; both are included in rollback and restoration.
+            changes.insert(0, (CFG, cfg))
+            if ui_bytes is not None:
+                staged_ui = tmp / UI.name
+                staged_ui.write_bytes(ui_bytes)
+                os.chmod(staged_ui, stat.S_IMODE(UI.stat().st_mode))
+                changes.append((UI, staged_ui))
         # Never change other bootstrapper files, even if codesign alters them.
         allowed = {str(p.relative_to(APP)) for p in (PLIST, BOOT, SEAL)}
         def files(root):
@@ -211,7 +338,7 @@ def install():
             run("/usr/bin/codesign", "--verify", "--strict", APP)
             # Verify active executable bytes by exact checksum rather than
             # recursing through Steam's nonstandard, unsigned cached web assets.
-            if sha(ACTIVE) != info[-1]["patched"]:
+            if sha(ACTIVE) != next(item["patched"] for item in info if item["path"] == str(ACTIVE)):
                 raise RuntimeError("Active client verification failed.")
         except Exception:
             if MANIFEST.is_file():
@@ -220,14 +347,21 @@ def install():
         refresh()
         print("INTEL_NATIVE_INSTALL_OK")
         print("Open normal Steam from Applications or the Dock. No separate launcher needed.")
-        print("The installer keeps Steam updates enabled; updates may replace the modified executable.")
+        if pin:
+            print("INTEL_NATIVE_CLIENT_UPDATE_PIN_ACTIVE")
+            print("Steam client updates temporarily inhibited; restore to resume normal updates.")
+            print("Compatibility UI asset verified.")
+        else:
+            print("Steam updates remain enabled and may replace modified files.")
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("operation", choices=("install", "restore", "status"))
+    parser.add_argument("operation", choices=("install", "repair-pin-client", "restore", "status"))
     args = parser.parse_args()
     if args.operation == "install":
         install()
+    elif args.operation == "repair-pin-client":
+        repair()
     elif args.operation == "restore":
         restore()
     else:
