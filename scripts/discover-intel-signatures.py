@@ -41,6 +41,7 @@ class MachO:
             raise ValueError("expected thin little-endian x86_64 Mach-O")
         self.sections = []
         self.text_base = None
+        self.uuid = None
         function_data = None
         pos = 32
         if pos + sizeofcmds > len(data):
@@ -64,11 +65,15 @@ class MachO:
                     if off + length > len(data):
                         raise ValueError("truncated section")
                     self.sections.append((name(seg), name(sec), addr, off, length))
+            elif cmd == 0x1b:  # LC_UUID
+                if size != 24:
+                    raise ValueError('invalid LC_UUID')
+                self.uuid = data[pos + 8:pos + 24].hex()
             elif cmd == 0x26:  # LC_FUNCTION_STARTS
                 _, _, off, length = struct.unpack_from("<4I", data, pos)
                 function_data = (off, length)
             pos += size
-        if self.text_base is None or function_data is None:
+        if self.text_base is None or function_data is None or self.uuid is None:
             raise ValueError("missing text or function starts")
         off, length = function_data
         end = off + length
@@ -145,7 +150,11 @@ def detail_candidates(entries, decoder, data, starts, start, off, end, module):
                 insn = insns[j]
                 rows.append({"offset": hex(insn.address - fn), "mnemonic": insn.mnemonic,
                              "operands": describe_operands(insn)})
-            details.append({"function": candidate, "size": stop - fn, "observations": rows})
+            prefix_size = min(64, stop - fn)
+            prefix = data[off + fn - start:off + fn - start + prefix_size]
+            details.append({"function": candidate, "size": stop - fn, "observations": rows,
+                            "prefix_size": prefix_size,
+                            "prefix_sha256": hashlib.sha256(prefix).hexdigest()})
             print("INTEL_LAYOUT", module, entry["name"], candidate,
                   json.dumps(rows, separators=(",", ":")), flush=True)
         entry["candidate_details"] = details
@@ -209,7 +218,7 @@ def analyze(path, profile, module):
                   "functions=" + str(len(entry["candidate_functions"])), flush=True)
         detail_candidates(entries, decoder, data, starts, start, off, end, module)
         return {"module": module, "x86_64_sha256": hashlib.sha256(data).hexdigest(),
-                "text_base": hex(image.text_base), "function_count": len(starts),
+                "text_base": hex(image.text_base), "uuid": image.uuid, "function_count": len(starts),
                 "entries": entries}
 
 

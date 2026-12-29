@@ -1,0 +1,64 @@
+name: Intel compatibility gate
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  gate:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.actor == github.repository_owner
+    runs-on: [self-hosted, macOS, X64, intel-macos]
+    timeout-minutes: 30
+    env:
+      PATH: /opt/local/bin:/opt/local/sbin:/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/bin
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - name: Generate Intel profile from installed Steam (read only)
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = x86_64
+          venv="$(mktemp -d "$RUNNER_TEMP/steam-gate.XXXXXX")"
+          trap 'rm -rf "$venv"' EXIT
+          python3 -m venv "$venv"
+          "$venv/bin/python" -m pip install --disable-pip-version-check --only-binary=:all: capstone==5.0.6
+          "$venv/bin/python" scripts/discover-intel-signatures.py \
+            --profile notproton/signatures/macos.arm64/1790904859.json \
+            --output build/signature-report/intel-candidates.json
+          "$venv/bin/python" scripts/generate-intel-gate-profile.py \
+            build/signature-report/intel-candidates.json build/gate/generated-profile.h
+      - name: Build native hook engine
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --quiet --no-checkout https://github.com/jmpews/Dobby.git build/dobby-intel-source
+          git -C build/dobby-intel-source checkout --quiet 5dfc8546954ce3b3198132ab13fddb89ee92cdd7
+          cmake -S build/dobby-intel-source -B build/dobby-intel -G Ninja \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_ARCHITECTURES=x86_64 -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0
+          cmake --build build/dobby-intel --target dobby --parallel "$(sysctl -n hw.ncpu)"
+      - name: Compile native compatibility gate and validate synthetic fixture
+        shell: bash
+        run: |
+          set -euo pipefail
+          lib="$(find "$PWD/build/dobby-intel" -name libdobby.dylib -type f | head -n 1)"
+          test -n "$lib"
+          flags=(-arch x86_64 -Ibuild/gate -Ibuild/dobby-intel-source/include -Iintel)
+          clang "${flags[@]}" -dynamiclib intel/gate.c "$lib" \
+            -Wl,-rpath,@loader_path -o build/gate/libsteamplay-intel-gate.dylib
+          /usr/bin/lipo build/gate/libsteamplay-intel-gate.dylib -verify_arch x86_64
+          clang "${flags[@]}" -O0 -fno-inline -DNP_INTEL_GATE_FIXTURE \
+            tests/intel-compat-gate.c intel/gate.c "$lib" \
+            -Wl,-rpath,"$(dirname "$lib")" -o build/gate/fixture
+          export DYLD_LIBRARY_PATH="$(dirname "$lib")"
+          build/gate/fixture
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: intel-gate-profile
+          path: |
+            build/gate/generated-profile.h
+            build/signature-report/intel-candidates.json
+          if-no-files-found: warn
