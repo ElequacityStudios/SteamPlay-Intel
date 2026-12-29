@@ -1,7 +1,15 @@
 # SteamPlay-Intel development status
 
-The upstream steamplay-mac code is being ported to Intel macOS. This is not yet a usable Steam compatibility tool.
+This is an experimental Intel macOS port of steamplay-mac, not yet an installable Steam compatibility tool.
 
-The hosted Intel CI builds the public Wine sources and their dependencies, then the Steam shim. It deliberately does not install Steam, patch the host, or download Apple D3DMetal. The native Steam injection library is a separate milestone: upstream's x86_64 slice is a stub and its resolver uses AArch64 instruction decoding. The Intel resolver and matching signatures must be implemented and validated before installing the tool.
+## Verified milestone
 
-Builds run on GitHub-hosted macos-26-intel. Homebrew is available there; it is not required on the eventual user's Mac. The native dependency scripts also accept tools installed under /opt/local. See the upstream README for provenance and license details.
+Local Intel CI run [52581052193](https://github.com/ElequacityStudios/SteamPlay-Intel/actions/runs/52581052193) successfully compiled all dependencies, native Wine 11.0, both WoW64 PE architectures, lsteamclient, and the Steam shim. The Wine executable reported its version and passed x86_64 architecture validation. The complete runtime was cached.
+
+## Next steps
+
+- Run the separate Intel Wine runtime smoke test against the cached build, using disposable prefixes and both 32-bit and 64-bit Windows programs.
+- Port the native Steam injection library and its ARM64 instruction resolver to x86_64. The installed Steam client has Intel slices, but the upstream NotProton Intel dylib is a stub. Build and validate Intel signatures before attempting injection.
+- Verify native Steam downloads and game launch, then test graphics backends.
+
+Build CI deliberately does not install Steam, patch the host, or download Apple D3DMetal. Hosted builds use macos-26-intel and Homebrew; the local MacPorts workflow is manually dispatched. See the upstream README for provenance and license details.
