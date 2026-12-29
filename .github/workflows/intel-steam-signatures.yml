@@ -1,0 +1,34 @@
+name: Intel Steam signature discovery
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  discover:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.actor == github.repository_owner
+    runs-on: [self-hosted, macOS, X64, intel-macos]
+    timeout-minutes: 30
+    env:
+      PATH: /opt/local/bin:/opt/local/sbin:/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/bin
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - name: Discover x86_64 candidates without loading Steam
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = x86_64
+          venv="$(mktemp -d "$RUNNER_TEMP/steam-signatures.XXXXXX")"
+          trap 'rm -rf "$venv"' EXIT
+          python3 -m venv "$venv"
+          "$venv/bin/python" -m pip install --disable-pip-version-check --only-binary=:all: capstone==5.0.6
+          "$venv/bin/python" scripts/discover-intel-signatures.py \
+            --profile notproton/signatures/macos.arm64/1790904859.json \
+            --output build/signature-report/intel-candidates.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: intel-signature-candidates
+          path: build/signature-report/intel-candidates.json
+          if-no-files-found: error
