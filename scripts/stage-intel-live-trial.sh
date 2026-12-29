@@ -27,8 +27,19 @@ lib="$tmp/libsteamplay-intel-live.dylib"
 cp "$ROOT/build/webui/libsteamplay-intel-live.dylib" "$lib"
 /usr/bin/xattr -c "$lib"
 /usr/bin/codesign -f -s - "$lib"
-/usr/bin/codesign -f -s - "$app/Contents/MacOS/steam_osx"
-/usr/bin/codesign -f -s - "$app"
+# codesign can interpret Steam's nonstandard bundle layout as nested code.
+# Sign an independent Mach-O file, not the bundle or its cached web assets.
+exe="$tmp/steam_osx"
+cp -pL "$app/Contents/MacOS/steam_osx" "$exe"
+/usr/bin/xattr -c "$exe"
+/usr/bin/lipo "$exe" -verify_arch x86_64
+/usr/bin/codesign -f -s - "$exe"
+/usr/bin/codesign --verify --strict "$exe"
+/usr/bin/codesign --verify --strict "$lib"
+# Replace only the copied executable. The launcher uses direct exec, not
+# LaunchServices, so do not attempt to sign the entire application bundle.
+mv -f "$exe" "$app/Contents/MacOS/steam_osx"
+echo "INTEL_TRIAL_EXECUTABLE_SIGNATURE_OK"
 mv "$app" "$SUP/SteamPlay-Intel Trial.app"
 mv "$lib" "$SUP/libsteamplay-intel-live.dylib"
 cat > "$SUP/Launch Trial.command" <<'EOF'
