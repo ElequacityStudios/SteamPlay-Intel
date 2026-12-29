@@ -62,9 +62,24 @@ def analyze(root):
         if path.stat().st_size > 64 * 1024 * 1024:
             continue
         raw = path.read_bytes()
-        new, a = APP.subn(b"true", raw)
-        new, b = SETTINGS.subn(rb"\g<1>true", new)
-        new, c = SECTION.subn(rb"\g<1>true", new)
+        # December Intel client: the audit found a new minifier layout.
+        # Pin the entire asset to the audited SHA-256 before applying exact
+        # literal replacements. If Steam updates it, require a new audit.
+        if sha(raw) == "507db07fded9662e992e7329aa06e4a1ae1a8d2f7c2b4ac98c5ee01831460e43":
+            app_old = b"gt()&&o.push({title:A(" + b"\x60#AppProperties_CompatibilityPage\x60),route:Z.AppProperties.Compatibility()"
+            app_new = app_old.replace(b"gt()", b"true", 1)
+            settings_old = b"Compatibility:{visible:t&&gt(),title:A(" + b"\x60#Settings_Page_Compatibility\x60)"
+            settings_new = settings_old.replace(b"gt()", b"true", 1)
+            section_old = b"function wAr(e){return gt()?(0,Y.jsxs)(Ja,{label:A(" + b"\x60#Settings_SteamPlay_SteamPlay\x60)"
+            section_new = section_old.replace(b"gt()", b"true", 1)
+            a, b, c = raw.count(app_old), raw.count(settings_old), raw.count(section_old)
+            if (a, b, c) != (2, 1, 1):
+                raise SystemExit("Audited SteamUI asset has unexpected gate counts; no files changed.")
+            new = raw.replace(app_old, app_new).replace(settings_old, settings_new).replace(section_old, section_new)
+        else:
+            new, a = APP.subn(b"true", raw)
+            new, b = SETTINGS.subn(rb"\g<1>true", new)
+            new, c = SECTION.subn(rb"\g<1>true", new)
         if a or b or c:
             print("UI_CANDIDATE", str(rel), "app", a, "settings", b, "section", c)
             totals = [x + y for x, y in zip(totals, (a, b, c))]
