@@ -1,0 +1,54 @@
+name: Intel macOS preflight
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/intel-preflight.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  preflight:
+    runs-on: [self-hosted, macOS, X64, intel-macos]
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - name: Native toolchain and Steam architecture
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="/opt/local/bin:/opt/local/sbin:$PATH"
+          test "$(uname -m)" = x86_64
+          sw_vers
+          xcode-select -p
+          clang --version
+          xcrun --show-sdk-path
+          printf 'int main(void){return 0;}\n' > "$RUNNER_TEMP/steamplay-intel-probe.c"
+          clang -arch x86_64 "$RUNNER_TEMP/steamplay-intel-probe.c" -o "$RUNNER_TEMP/steamplay-intel-probe"
+          "$RUNNER_TEMP/steamplay-intel-probe"
+          port version
+          for tool in git cmake ninja meson pkg-config bison flex ccache nasm autoconf swiftc; do
+            command -v "$tool" || echo "::warning::Missing $tool"
+          done
+          port installed | grep -Ei 'mingw|llvm|lld|freetype|bison|flex|nasm|ccache' || true
+          for root in /Applications/Steam.app "$HOME/Library/Application Support/Steam/Steam.AppBundle/Steam"; do
+            if [ -d "$root" ]; then
+              find "$root" -type f \( -name steam_osx -o -name steamclient.dylib -o -name steamui.dylib \) -print0 |
+                while IFS= read -r -d '' binary; do
+                  file "$binary"
+                  lipo -archs "$binary" || true
+                  shasum -a 256 "$binary"
+                done
+            fi
+          done
+          git submodule status
+          for script in scripts/*.sh; do bash -n "$script"; done
+      - name: Inspect pinned Steam hook implementation
+        shell: bash
+        run: |
+          grep -nE 'ARCH|X86_STUB|ARM64_DYLIB' notproton/Makefile | head -25
+          find notproton/signatures -maxdepth 2 -type d
+          grep -nE 'AArch64|arm64|ADRP' notproton/dylib/resolver/anchor.c | head -20
