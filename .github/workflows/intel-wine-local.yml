@@ -1,0 +1,123 @@
+name: Intel Wine build (local)
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: intel-wine-local-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  wine:
+    # Manual owner-only dispatch on main; never schedule PR builds here.
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.actor == github.repository_owner
+    runs-on: [self-hosted, macOS, X64, intel-macos]
+    timeout-minutes: 180
+    env:
+      PATH: /opt/local/bin:/opt/local/sbin:/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/bin
+      CCACHE_MAXSIZE: '1G'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - name: Identify toolchain for cache keys
+        id: toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "id=$( { sw_vers -buildVersion; clang --version; xcrun --show-sdk-version; } | shasum -a 256 | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+      - name: Check locally installed MacPorts tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = x86_64
+          xcode-select -p
+          port version
+          missing=0
+          for tool in git cmake ninja meson pkg-config bison flex ccache nasm autoconf i686-w64-mingw32-gcc x86_64-w64-mingw32-gcc; do
+            if ! command -v "$tool"; then
+              echo "::error::Missing $tool"
+              missing=1
+            fi
+          done
+          if [ "$missing" != 0 ]; then
+            echo "Install tools once in your terminal: sudo port install git cmake ninja meson pkgconfig bison flex ccache nasm autoconf mingw-w64"
+            exit 1
+          fi
+          df -h .
+      - uses: actions/cache/restore@v4
+        id: downloads-cache
+        with:
+          path: downloads
+          key: intel-local-downloads-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            intel-local-downloads-v1-
+      - uses: actions/cache/restore@v4
+        id: deps-cache
+        with:
+          path: build/deps
+          key: intel-local-deps-v1-${{ steps.toolchain.outputs.id }}-${{ hashFiles('scripts/build-deps.sh', 'scripts/prepare-wine-src.sh') }}
+      - uses: actions/cache/restore@v4
+        id: compiler-cache
+        with:
+          path: build/ccache
+          key: intel-local-ccache-v1-${{ steps.toolchain.outputs.id }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            intel-local-ccache-v1-${{ steps.toolchain.outputs.id }}-
+      - name: Prepare pinned Wine sources
+        id: prepare
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p build/logs
+          bash scripts/prepare-wine-src.sh 2>&1 | tee build/logs/prepare.log
+      - name: Build native x86_64 dependencies
+        if: steps.deps-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/build-deps.sh 2>&1 | tee build/logs/deps.log
+      - uses: actions/cache/save@v4
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' && steps.downloads-cache.outputs.cache-hit != 'true' }}
+        with:
+          path: downloads
+          key: ${{ steps.downloads-cache.outputs.cache-primary-key }}
+      - uses: actions/cache/save@v4
+        if: steps.deps-cache.outputs.cache-hit != 'true'
+        with:
+          path: build/deps
+          key: ${{ steps.deps-cache.outputs.cache-primary-key }}
+      - name: Build native Wine and WoW64
+        id: wine-build
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/build-wine.sh 2>&1 | tee build/logs/wine.log
+          lipo -verify_arch x86_64 build/wine-install/lib/wine/x86_64-unix/wine
+          build/wine-install/bin/wine --version
+      - uses: actions/cache/save@v4
+        if: ${{ !cancelled() && steps.wine-build.outcome != 'skipped' && steps.compiler-cache.outputs.cache-primary-key != '' && hashFiles('build/ccache/**') != '' }}
+        with:
+          path: build/ccache
+          key: ${{ steps.compiler-cache.outputs.cache-primary-key }}
+      - name: Compile Steam shim
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/build-steam-shim.sh 2>&1 | tee build/logs/shim.log
+      - name: Collect configuration logs
+        if: always()
+        shell: bash
+        run: |
+          mkdir -p build/logs
+          if [ -d build ]; then
+            find build -name config.log -type f | while IFS= read -r p; do
+              cp "$p" "build/logs/$(echo "$p" | tr / _)"
+            done
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: intel-wine-local-build-logs
+          path: build/logs/
+          if-no-files-found: warn
