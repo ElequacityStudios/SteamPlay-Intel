@@ -32,3 +32,37 @@ jobs:
           name: intel-signature-candidates
           path: build/signature-report/intel-candidates.json
           if-no-files-found: error
+  hook-fixture:
+    needs: discover
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.actor == github.repository_owner
+    runs-on: [self-hosted, macOS, X64, intel-macos]
+    timeout-minutes: 20
+    env:
+      PATH: /opt/local/bin:/opt/local/sbin:/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/bin
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build pinned Dobby for native Intel
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p build
+          git clone --quiet --no-checkout https://github.com/jmpews/Dobby.git build/dobby-intel-source
+          git -C build/dobby-intel-source checkout --quiet 5dfc8546954ce3b3198132ab13fddb89ee92cdd7
+          cmake -S build/dobby-intel-source -B build/dobby-intel -G Ninja \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_ARCHITECTURES=x86_64 -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0
+          cmake --build build/dobby-intel --target dobby --parallel "$(sysctl -n hw.ncpu)"
+      - name: Test Intel hook and register-context support on synthetic functions
+        shell: bash
+        run: |
+          set -euo pipefail
+          lib="$(find "$PWD/build/dobby-intel" -name libdobby.dylib -type f | head -n 1)"
+          test -n "$lib"
+          /usr/bin/lipo "$lib" -verify_arch x86_64
+          clang -arch x86_64 -O0 -fno-inline -Ibuild/dobby-intel-source/include \
+            tests/intel-hook-fixture.c "$lib" -Wl,-rpath,"$(dirname "$lib")" -o build/intel-hook-fixture
+          export DYLD_LIBRARY_PATH="$(dirname "$lib")"
+          build/intel-hook-fixture inline
+          build/intel-hook-fixture instrument

@@ -14,7 +14,7 @@ import tempfile
 from pathlib import Path
 
 from capstone import Cs, CS_ARCH_X86, CS_MODE_64
-from capstone.x86_const import X86_OP_MEM, X86_REG_RIP
+from capstone.x86_const import X86_OP_MEM, X86_OP_REG, X86_OP_IMM, X86_REG_RIP
 
 
 def uleb(data, start, end):
@@ -104,6 +104,53 @@ class MachO:
         return sorted(set(hits))
 
 
+def describe_operands(insn):
+    result = []
+    for op in insn.operands:
+        if op.type == X86_OP_REG:
+            result.append({"reg": insn.reg_name(op.reg), "size": op.size})
+        elif op.type == X86_OP_MEM:
+            result.append({"base": insn.reg_name(op.mem.base), "index": insn.reg_name(op.mem.index),
+                           "scale": op.mem.scale, "offset": op.mem.disp, "size": op.size})
+        elif op.type == X86_OP_IMM:
+            result.append({"immediate": hex(op.imm), "size": op.size})
+    return result
+
+
+def detail_candidates(entries, decoder, data, starts, start, off, end, module):
+    """Bounded operand metadata for the compat manager, not raw code or whole functions."""
+    focus = ("BIsCompatibilityToolEnabled", "YldRegisterTool",
+             "GetOSListOverrideForApp.oslist_gate", "ResolveCompatToolForApp.local_redirect",
+             "SetCompatToolMapping", "FindToolForTargetApp")
+    for entry in entries:
+        if not any(entry["name"].endswith(name) for name in focus):
+            continue
+        details = []
+        for candidate in entry["candidate_functions"]:
+            fn = int(candidate, 16)
+            i = bisect.bisect_left(starts, fn)
+            if i == len(starts) or starts[i] != fn:
+                continue
+            stop = starts[i + 1] if i + 1 < len(starts) else end
+            insns = [insn for insn in decoder.disasm(
+                data[off + fn - start:off + stop - start], fn) if insn.id]
+            refs = {int(r["instruction"], 16) for r in entry["references"]
+                    if r["function"] == candidate}
+            chosen = set(range(min(36, len(insns))))
+            for j, insn in enumerate(insns):
+                if insn.address in refs:
+                    chosen.update(range(max(0, j - 12), min(len(insns), j + 13)))
+            rows = []
+            for j in sorted(chosen)[:90]:
+                insn = insns[j]
+                rows.append({"offset": hex(insn.address - fn), "mnemonic": insn.mnemonic,
+                             "operands": describe_operands(insn)})
+            details.append({"function": candidate, "size": stop - fn, "observations": rows})
+            print("INTEL_LAYOUT", module, entry["name"], candidate,
+                  json.dumps(rows, separators=(",", ":")), flush=True)
+        entry["candidate_details"] = details
+
+
 def analyze(path, profile, module):
     with tempfile.TemporaryDirectory(prefix="steam-intel-scan-") as work:
         thin = Path(work) / module
@@ -160,6 +207,7 @@ def analyze(path, profile, module):
             entry.setdefault("status", "candidate only" if refs else "unresolved")
             print(module, entry["name"], entry["status"],
                   "functions=" + str(len(entry["candidate_functions"])), flush=True)
+        detail_candidates(entries, decoder, data, starts, start, off, end, module)
         return {"module": module, "x86_64_sha256": hashlib.sha256(data).hexdigest(),
                 "text_base": hex(image.text_base), "function_count": len(starts),
                 "entries": entries}
