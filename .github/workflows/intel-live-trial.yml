@@ -3,12 +3,13 @@ on:
   workflow_dispatch:
     inputs:
       operation:
-        description: Stage the opt-in live trial or inspect only its diagnostic markers
+        description: Stage the backend, prepare the explicit temporary-signing launcher, or inspect diagnostics
         type: choice
         required: true
         default: stage
         options:
           - stage
+          - prepare-signed-launcher
           - inspect
 permissions:
   contents: read
@@ -88,6 +89,10 @@ jobs:
         if: inputs.operation == 'stage'
         shell: bash
         run: bash scripts/stage-intel-live-trial.sh
+      - name: Prepare explicit temporary-signing launcher (no changes to Steam)
+        if: inputs.operation == 'prepare-signed-launcher'
+        shell: bash
+        run: bash scripts/prepare-intel-signed-launcher.sh
       - name: Inspect trial log markers only
         if: inputs.operation == 'inspect'
         shell: bash
