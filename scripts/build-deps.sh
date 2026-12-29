@@ -25,7 +25,9 @@ fi
 export CC="clang -arch x86_64" CXX="clang++ -arch x86_64"
 export CFLAGS="-O2" CXXFLAGS="-O2"
 export CPPFLAGS="-I$PREFIX/include"
-export LDFLAGS="-L$PREFIX/lib -Wl,-headerpad_max_install_names"
+# Native configure tests execute linked programs, unlike the former ARM cross-build.
+# Their loader must be able to resolve the private libraries' @rpath install names.
+export LDFLAGS="-L$PREFIX/lib -Wl,-rpath,$PREFIX/lib -Wl,-headerpad_max_install_names"
 # Only our own x86_64 prefix; Homebrew's arm64 .pc files must never be picked up.
 export PKG_CONFIG_LIBDIR="$PREFIX/lib/pkgconfig"
 export PKG_CONFIG_PATH=""
@@ -49,6 +51,8 @@ fix_ids() {
         for dep in $(otool -L "$f" | awk 'NR>1{print $1}' | grep "^$PREFIX/lib/" || true); do
             install_name_tool -change "$dep" "@rpath/${dep##*/}" "$f"
         done
+        # Do not retain an absolute build directory in the distributable libraries.
+        install_name_tool -delete_rpath "$PREFIX/lib" "$f" 2>/dev/null || true
         install_name_tool -add_rpath @loader_path "$f" 2>/dev/null || true
         codesign -f -s - "$f" 2>/dev/null
     done
@@ -76,7 +80,7 @@ build_nettle() {
     cd "$WORK/nettle"
     ./configure --prefix="$PREFIX" --host=x86_64-apple-darwin --build="$BUILD_TRIPLET" --enable-shared --disable-static \
         --disable-documentation --disable-openssl --disable-assembler \
-        --libdir="$PREFIX/lib"
+        --libdir="$PREFIX/lib" || { tail -n 120 config.log >&2; exit 1; }
     make -j"$JOBS" && make install && fix_ids
 }
 
