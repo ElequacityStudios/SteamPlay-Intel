@@ -1,0 +1,37 @@
+name: Intel native Steam integration
+on:
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: Install into normal Steam, restore originals, or inspect status
+        type: choice
+        required: true
+        default: install
+        options:
+          - install
+          - restore
+          - status
+permissions:
+  contents: read
+jobs:
+  native:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.actor == github.repository_owner
+    runs-on: [self-hosted, macOS, X64, intel-macos]
+    timeout-minutes: 10
+    env:
+      PATH: /opt/local/bin:/opt/local/sbin:/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/bin
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Manage native Steam installation
+        shell: bash
+        env:
+          NATIVE_OPERATION: ${{ inputs.operation }}
+        run: |
+          set -euo pipefail
+          python3 scripts/install-intel-native.py "$NATIVE_OPERATION"
+      - name: Read backend diagnostics
+        if: always() && inputs.operation == 'status'
+        shell: bash
+        run: python3 scripts/inspect-intel-live-trial.py
