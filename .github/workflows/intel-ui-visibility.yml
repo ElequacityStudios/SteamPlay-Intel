@@ -6,7 +6,7 @@ on:
         description: Audit or apply only the UI visibility changes; restore reverses them
         type: choice
         required: true
-        default: apply
+        default: audit
         options:
           - audit
           - apply

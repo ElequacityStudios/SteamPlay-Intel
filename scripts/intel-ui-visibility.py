@@ -2,6 +2,7 @@
 """Minimal, reversible SteamUI visibility experiment. No backend spoofing."""
 import argparse
 import hashlib
+import gzip
 import json
 import os
 from pathlib import Path
@@ -35,6 +36,10 @@ def roots():
              STEAM / "steamui",
              Path("/Applications/Steam.app/Contents/MacOS/steamui"),
              Path("/Applications/Steam.app/Contents/Resources/steamui")]
+    # Some client builds relocate their web assets within the app bundle.
+    for bundle in (STEAM / "Steam.AppBundle/Steam/Contents", Path("/Applications/Steam.app/Contents")):
+        if bundle.is_dir():
+            paths.extend(p for p in bundle.rglob("steamui") if p.is_dir())
     result = []
     for path in paths:
         if path.is_dir() and path.resolve() not in result:
@@ -66,6 +71,62 @@ def analyze(root):
             changes.append((path, raw, new))
     print("UI_ROOT_MATCH_COUNTS", *totals)
     return changes, totals
+
+def audit_root(root):
+    print("UI_AUDIT_ROOT", str(root))
+    count = compressed = 0
+    markers = (
+        b"#AppProperties_CompatibilityPage",
+        b"#AppProperties_CompatilibityForceTool",
+        b"#AppProperties_Compat_SelectTool",
+        b"Compatibility:{visible:",
+        b"#Settings_SteamPlay_SteamPlay",
+        b"compat_show_all_tools",
+    )
+    total = {m: 0 for m in markers}
+    for path in sorted(root.rglob("*")):
+        if path.is_symlink() or not path.is_file():
+            continue
+        if not path.resolve().is_relative_to(root):
+            continue
+        rel = path.relative_to(root)
+        if any(part in ("localization", "libraries") for part in rel.parts):
+            continue
+        if not (path.name.endswith(".js") or path.name.endswith(".js.gz")):
+            continue
+        if path.stat().st_size > 64 * 1024 * 1024:
+            continue
+        count += 1
+        raw = path.read_bytes()
+        if raw.startswith(b"\x1f\x8b"):
+            compressed += 1
+            try:
+                with gzip.open(path, "rb") as f:
+                    raw = f.read(64 * 1024 * 1024 + 1)
+            except OSError:
+                continue
+        if len(raw) > 64 * 1024 * 1024:
+            continue
+        hits = {m: raw.count(m) for m in markers}
+        if not any(hits.values()):
+            continue
+        print("UI_ASSET", str(rel), "bytes", len(raw),
+              "sha256", sha(raw), "gzip", path.name.endswith(".gz"))
+        for marker, n in hits.items():
+            total[marker] += n
+            if not n:
+                continue
+            print("UI_MARKER", marker.decode(), "count", n)
+            # Tiny bounded excerpts around public UI labels only, not whole files.
+            # These reveal the platform predicate even when minified names change.
+            for match in list(re.finditer(re.escape(marker), raw))[:3]:
+                start = max(0, match.start() - 112)
+                end = min(len(raw), match.end() + 80)
+                snippet = raw[start:end].decode("utf-8", errors="replace")
+                print("UI_GATE_CONTEXT", json.dumps(snippet, ensure_ascii=True))
+    print("UI_ASSET_COUNTS", count, "gzip", compressed)
+    print("UI_MARKER_TOTALS", json.dumps({m.decode(): v for m, v in total.items()}))
+
 
 def atomic_write(path, data):
     mode = stat.S_IMODE(path.stat().st_mode)
@@ -113,15 +174,18 @@ def main():
 
     candidates = []
     for root in roots():
+        if operation == "audit":
+            audit_root(root)
         changes, totals = analyze(root)
         if totals[0] == 2 and totals[1] == 1 and totals[2] <= 1:
             candidates.append((root, changes))
+    if operation == "audit":
+        print("INTEL_UI_AUDIT_COMPLETE", "matching_roots", len(candidates))
+        return
     if len(candidates) != 1:
         raise SystemExit("Expected exactly one SteamUI root with two app gates and one settings gate. No files changed.")
     root, changes = candidates[0]
     print("UI_VISIBILITY_ANCHORS_OK", len(changes))
-    if operation == "audit":
-        return
     stopped()
     if BACKUP.exists():
         raise SystemExit("Existing backup present. Restore first; retain the backup for recovery.")
