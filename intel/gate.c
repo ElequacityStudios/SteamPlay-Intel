@@ -3,6 +3,7 @@
 #include <CommonCrypto/CommonDigest.h>
 #include <dobby.h>
 #include <stdbool.h>
+#include <stdatomic.h>
 #include <string.h>
 
 #if !defined(__x86_64__)
@@ -13,6 +14,8 @@ typedef bool (*gate_fn)(void *, uint32_t);
 static gate_fn original;
 static void *hook_site;
 static uint32_t enabled_offset;
+static _Atomic(uintptr_t) last_manager;
+uintptr_t np_intel_gate_manager(void) { return atomic_load(&last_manager); }
 
 int np_intel_gate_validate(const struct mach_header_64 *mh, intptr_t slide,
                           const struct np_intel_gate_profile *profile, void **out) {
@@ -69,7 +72,9 @@ int np_intel_gate_validate(const struct mach_header_64 *mh, intptr_t slide,
 static bool enable_gate(void *self, uint32_t appid) {
     if (!original || !self) return false;
     *((unsigned char *)self + enabled_offset) = 1;
-    return original(self, appid);
+    bool result = original(self, appid);
+    atomic_store(&last_manager, (uintptr_t)self);
+    return result;
 }
 
 static int install_checked(const struct mach_header_64 *mh, intptr_t slide,

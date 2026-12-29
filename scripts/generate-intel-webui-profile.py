@@ -49,6 +49,13 @@ for key, entry in entries.items():
     out.append("static const struct np_intel_gate_profile np_profile_%s = {" % key)
     out.append("  .uuid = %s, .entry_offset = %s, .enabled_offset = 0x810," % (arr(data["uuid"], 16), expected[0]))
     out.append("  .prefix_sha256 = %s };" % arr(expected[1], 32))
+lookup = data["native_tool_lookup"]
+require(lookup["corroborated"] and lookup["function"]["relative"] == "0x680692"
+        and lookup["function"]["prefix_size"] == 64, "native name lookup evidence changed")
+entry = lookup["function"]
+out.append("static const struct np_intel_gate_profile np_profile_tool_lookup = {")
+out.append("  .uuid = %s, .entry_offset = %s, .enabled_offset = 0x810," % (arr(data["uuid"], 16), entry["relative"]))
+out.append("  .prefix_sha256 = %s };" % arr(entry["prefix_sha256"], 32))
 path = Path(sys.argv[2])
 path.parent.mkdir(parents=True, exist_ok=True)
 path.write_text("\n".join(out) + "\n")

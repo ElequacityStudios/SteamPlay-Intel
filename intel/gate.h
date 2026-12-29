@@ -16,6 +16,7 @@ struct np_intel_gate_profile {
 int np_intel_gate_validate(const struct mach_header_64 *, intptr_t,
                           const struct np_intel_gate_profile *, void **);
 int np_intel_gate_install(const struct mach_header_64 *, intptr_t);
+uintptr_t np_intel_gate_manager(void);
 #ifdef NP_INTEL_GATE_FIXTURE
 int np_intel_gate_install_fixture(const struct mach_header_64 *, intptr_t,
                                  const struct np_intel_gate_profile *);

@@ -17,7 +17,8 @@
 static const struct mach_header_64 *g_image;
 static intptr_t g_slide;
 static csh g_decoder;
-static uintptr_t g_accessor, g_parser, g_lookup;
+static uintptr_t g_accessor, g_parser, g_lookup, g_lookup_site;
+uintptr_t np_intel_webui_dispatch_site(void) { return g_lookup_site; }
 
 static int decode_function(uintptr_t fn, cs_insn **out, size_t *count) {
     uintptr_t begin = 0, end = 0;
@@ -531,7 +532,8 @@ int np_intel_webui_prepare(const struct mach_header_64 *mh, intptr_t slide) {
         cs_close(&g_decoder); return 0;
     }
     g_image = mh; g_slide = slide;
-    if (!np_webui_lookup_site(reg, dispatch) ||
+    g_lookup_site = np_webui_lookup_site(reg, dispatch);
+    if (!g_lookup_site ||
         !np_webui_init(mh, slide, reg, dispatch, response)) {
         g_image = NULL;
         cs_close(&g_decoder);

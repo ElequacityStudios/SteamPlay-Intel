@@ -196,6 +196,17 @@ def analyze(data, profile):
     emit("WEBUI_MESSAGE_TYPES", messages)
     emit("WEBUI_ROUTE_LITERALS", routes)
 
+    # The name lookup is reached by the existing FindToolForTargetApp path
+    # and ResolveCompatToolForApp. Require both independently observed calls.
+    name_lookup = 0x680692
+    expected_sites = {(0x681bb0, 0x681cde), (0x682280, 0x6822a5)}
+    actual_sites = set(calls[name_lookup])
+    lookup_fn = fingerprint(name_lookup)
+    name_lookup_evidence = {"function": lookup_fn,
+                            "corroborated": expected_sites <= actual_sites,
+                            "callers": len(actual_sites)}
+    emit("WEBUI_NATIVE_TOOL_LOOKUP", name_lookup_evidence)
+
     # Bounded layout metadata from the actual Intel tool registration path.
     layouts = {}
     for name in (NAMES[0], NAMES[1], NAMES[2], NAMES[3], NAMES[5], NAMES[6], NAMES[7], NAMES[8], NAMES[9]):
@@ -208,7 +219,7 @@ def analyze(data, profile):
     return {"arch": "x86_64", "uuid": image.uuid, "sha256": hashlib.sha256(data).hexdigest(),
             "functions": symbols, "shared_calls": lookups, "registry_accessors": accessors,
             "parse_candidates": parse, "message_type_strings": messages,
-            "route_literals": routes, "layout_observations": layouts}
+            "route_literals": routes, "native_tool_lookup": name_lookup_evidence, "layout_observations": layouts}
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)

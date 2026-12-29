@@ -44,5 +44,6 @@ int np_webui_register_route(const char *name, uintptr_t request_vptr,
 
 /* Explicit Intel initialization; no automatic hooks or Steam modifications. */
 int np_intel_webui_prepare(const struct mach_header_64 *mh, intptr_t slide);
+uintptr_t np_intel_webui_dispatch_site(void);
 
 #endif // NOTPROTON_FEATS_WEBUI_H
