@@ -15,11 +15,22 @@ INSTALL="$ROOT/build/wine-install"
 JOBS="$(sysctl -n hw.ncpu)"
 
 export MACOSX_DEPLOYMENT_TARGET=14.0
-export PATH="/opt/homebrew/opt/bison/bin:/opt/homebrew/opt/flex/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+# Use the host toolchain, not a hard-coded Apple Silicon Homebrew location.
+if [ "$(uname -m)" = x86_64 ]; then
+    export PATH="/opt/local/bin:/opt/local/sbin:/usr/local/opt/bison/bin:/usr/local/opt/flex/bin:/usr/local/bin:$PATH"
+    BUILD_TRIPLET=x86_64-apple-darwin
+else
+    export PATH="/opt/homebrew/opt/bison/bin:/opt/homebrew/opt/flex/bin:/opt/homebrew/bin:$PATH"
+    BUILD_TRIPLET=aarch64-apple-darwin
+fi
 export PKG_CONFIG_LIBDIR="$DEPS/lib/pkgconfig"
 export PKG_CONFIG_PATH=""
 export CCACHE_DIR="$ROOT/build/ccache"
 
+# On Intel the target tools are already native; only the ARM cross-build needs a separate tree.
+WINE_TOOLS_ARG=()
+if [ "$(uname -m)" != x86_64 ]; then
+WINE_TOOLS_ARG+=(--with-wine-tools="$TOOLS")
 # Wine 11.0 needs native build tools (winebuild, winegcc, widl, wrc, makedep...) to cross
 # compile; build them from the same tree for the arm64 build machine first.
 if [ ! -x "$TOOLS/tools/winebuild/winebuild" ] || ! grep -q '#define SONAME_LIBFREETYPE' "$TOOLS/include/config.h"; then
@@ -40,6 +51,8 @@ fi
 # out-of-tree tools build only has them in the source tree.
 for f in "$SRC"/nls/*.nls; do ln -sf "$f" "$TOOLS/nls/${f##*/}"; done
 
+fi
+
 mkdir -p "$BUILD"
 cd "$BUILD"
 
@@ -49,7 +62,7 @@ if [ ! -f Makefile ] || [ "${1:-}" = "--reconfigure" ]; then
     # resolves a leaf-name dlopen through the caller's rpaths.
     "$SRC/configure" \
         --prefix="$INSTALL" \
-        --host=x86_64-apple-darwin --build=aarch64-apple-darwin --with-wine-tools="$TOOLS" \
+        --host=x86_64-apple-darwin --build="$BUILD_TRIPLET" ${WINE_TOOLS_ARG[@]+"${WINE_TOOLS_ARG[@]}"} \
         --enable-archs=i386,x86_64 \
         --with-mingw \
         --disable-tests \
@@ -65,7 +78,7 @@ if [ ! -f Makefile ] || [ "${1:-}" = "--reconfigure" ]; then
         CPPFLAGS="-I$DEPS/include" \
         LDFLAGS="-L$DEPS/lib -Wl,-rpath,@loader_path/../.. -Wl,-headerpad_max_install_names" \
         ac_cv_lib_soname_MoltenVK=libMoltenVK.dylib \
-        PKG_CONFIG=/opt/homebrew/bin/pkg-config \
+        PKG_CONFIG="$(command -v pkg-config)" \
         FREETYPE_CFLAGS="-I$DEPS/include/freetype2" FREETYPE_LIBS="-L$DEPS/lib -lfreetype" \
         SDL2_CFLAGS="-I$DEPS/include/SDL2 -D_THREAD_SAFE" SDL2_LIBS="-L$DEPS/lib -lSDL2" \
         GNUTLS_CFLAGS="-I$DEPS/include" GNUTLS_LIBS="-L$DEPS/lib -lgnutls" \
@@ -88,4 +101,4 @@ make install-lib
 # install-lib installs the loader only as lib/wine/x86_64-unix/wine (what NotProton's run
 # script calls); give bin/ the usual name too.
 ln -sf ../lib/wine/x86_64-unix/wine "$INSTALL/bin/wine"
-"$INSTALL/bin/wine" --version || true
+"$INSTALL/bin/wine" --version

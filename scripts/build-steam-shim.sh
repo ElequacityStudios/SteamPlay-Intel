@@ -15,7 +15,14 @@ BUILD="$ROOT/build/wine-11.15-shim"
 OUT="$ROOT/build/bridge"
 WINE_COMMIT=2df1ee28039cf84776eb1421ed90bd154cebb65f
 
-export PATH="/opt/homebrew/opt/bison/bin:/opt/homebrew/opt/flex/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+# Use the host toolchain, not a hard-coded Apple Silicon Homebrew location.
+if [ "$(uname -m)" = x86_64 ]; then
+    export PATH="/opt/local/bin:/opt/local/sbin:/usr/local/opt/bison/bin:/usr/local/opt/flex/bin:/usr/local/bin:$PATH"
+    BUILD_TRIPLET=x86_64-apple-darwin
+else
+    export PATH="/opt/homebrew/opt/bison/bin:/opt/homebrew/opt/flex/bin:/opt/homebrew/bin:$PATH"
+    BUILD_TRIPLET=aarch64-apple-darwin
+fi
 
 if [ ! -d "$SRC/.git" ]; then
     git clone --quiet --depth 1 --branch wine-11.15 https://gitlab.winehq.org/wine/wine.git "$SRC"

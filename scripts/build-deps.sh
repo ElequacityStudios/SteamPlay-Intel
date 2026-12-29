@@ -14,7 +14,14 @@ PREFIX="$ROOT/build/deps"
 JOBS="$(sysctl -n hw.ncpu)"
 
 export MACOSX_DEPLOYMENT_TARGET=14.0
-export PATH="/opt/homebrew/opt/bison/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+# Use the host toolchain, not a hard-coded Apple Silicon Homebrew location.
+if [ "$(uname -m)" = x86_64 ]; then
+    export PATH="/opt/local/bin:/opt/local/sbin:/usr/local/opt/bison/bin:/usr/local/opt/flex/bin:/usr/local/bin:$PATH"
+    BUILD_TRIPLET=x86_64-apple-darwin
+else
+    export PATH="/opt/homebrew/opt/bison/bin:/opt/homebrew/opt/flex/bin:/opt/homebrew/bin:$PATH"
+    BUILD_TRIPLET=aarch64-apple-darwin
+fi
 export CC="clang -arch x86_64" CXX="clang++ -arch x86_64"
 export CFLAGS="-O2" CXXFLAGS="-O2"
 export CPPFLAGS="-I$PREFIX/include"
@@ -55,7 +62,7 @@ fresh() { # copy a pristine source dir into the work area
 build_gmp() {
     log gmp
     fresh gmp "$CXSRC/gnutls/gmp"
-    ./configure --prefix="$PREFIX" --host=x86_64-apple-darwin --build=aarch64-apple-darwin --enable-shared --disable-static \
+    ./configure --prefix="$PREFIX" --host=x86_64-apple-darwin --build="$BUILD_TRIPLET" --enable-shared --disable-static \
         --disable-assembly
     make -j"$JOBS" && make install && fix_ids
 }
@@ -67,7 +74,7 @@ build_nettle() {
         fe9ff51cb1f2abb5e65a6b8c10a92da0ab5ab6eaf26e7fc2b675c45f1fb519b5 nettle-3.10.2.tar.gz
     rm -rf "$WORK/nettle" && mkdir -p "$WORK/nettle" && tar -xzf "$DL/nettle-3.10.2.tar.gz" -C "$WORK/nettle" --strip-components=1
     cd "$WORK/nettle"
-    ./configure --prefix="$PREFIX" --host=x86_64-apple-darwin --build=aarch64-apple-darwin --enable-shared --disable-static \
+    ./configure --prefix="$PREFIX" --host=x86_64-apple-darwin --build="$BUILD_TRIPLET" --enable-shared --disable-static \
         --disable-documentation --disable-openssl --disable-assembler \
         --libdir="$PREFIX/lib"
     make -j"$JOBS" && make install && fix_ids
@@ -76,7 +83,7 @@ build_nettle() {
 build_gnutls() {
     log gnutls
     fresh gnutls "$CXSRC/gnutls/gnutls"
-    ./configure --prefix="$PREFIX" --host=x86_64-apple-darwin --build=aarch64-apple-darwin --enable-shared --disable-static \
+    ./configure --prefix="$PREFIX" --host=x86_64-apple-darwin --build="$BUILD_TRIPLET" --enable-shared --disable-static \
         --with-included-libtasn1 --with-included-unistring --without-p11-kit --without-idn \
         --without-brotli --without-zstd --without-tpm --without-tpm2 --disable-doc \
         --disable-tests --disable-tools --disable-cxx --disable-nls --disable-guile \
@@ -129,8 +136,10 @@ build_ffmpeg() {
         de668509caf9e35e3cd162473441fdb29538c6d96ed080292b3cf9e6fc5d558f ffmpeg-7.1.5.tar.xz
     rm -rf "$WORK/ffmpeg" && mkdir -p "$WORK/ffmpeg" && tar -xJf "$DL/ffmpeg-7.1.5.tar.xz" -C "$WORK/ffmpeg" --strip-components=1
     cd "$WORK/ffmpeg"
-    ./configure --prefix="$PREFIX" --enable-cross-compile --arch=x86_64 --target-os=darwin \
-        --cc="clang -arch x86_64" --cxx="clang++ -arch x86_64" --x86asmexe=/opt/homebrew/bin/nasm \
+    local cross=()
+    if [ "$(uname -m)" != x86_64 ]; then cross+=(--enable-cross-compile); fi
+    ./configure --prefix="$PREFIX" ${cross[@]+"${cross[@]}"} --arch=x86_64 --target-os=darwin \
+        --cc="clang -arch x86_64" --cxx="clang++ -arch x86_64" --x86asmexe="$(command -v nasm)" \
         --extra-cflags="-mmacosx-version-min=$MACOSX_DEPLOYMENT_TARGET" \
         --extra-ldflags="-mmacosx-version-min=$MACOSX_DEPLOYMENT_TARGET" \
         --enable-shared --disable-static --enable-pic --disable-programs --disable-doc \

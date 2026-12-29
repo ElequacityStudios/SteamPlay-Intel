@@ -1,0 +1,73 @@
+name: Intel Wine build
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/intel-wine.yml'
+      - 'scripts/**'
+      - 'patches/**'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: intel-wine-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  wine:
+    runs-on: macos-26-intel
+    timeout-minutes: 180
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - name: Install build tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = x86_64
+          brew install meson nasm ccache mingw-w64 bison flex
+          echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix flex)/bin" >> "$GITHUB_PATH"
+          df -h .
+      - name: Prepare pinned Wine sources
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p build/logs
+          bash scripts/prepare-wine-src.sh 2>&1 | tee build/logs/prepare.log
+      - name: Build native x86_64 dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/build-deps.sh 2>&1 | tee build/logs/deps.log
+      - name: Build native Wine and WoW64
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/build-wine.sh 2>&1 | tee build/logs/wine.log
+          lipo -verify_arch x86_64 build/wine-install/lib/wine/x86_64-unix/wine
+          build/wine-install/bin/wine --version
+      - name: Compile Steam shim
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/build-steam-shim.sh 2>&1 | tee build/logs/shim.log
+      - name: Collect configuration logs
+        if: always()
+        shell: bash
+        run: |
+          mkdir -p build/logs
+          if [ -d build ]; then
+            find build -name config.log -type f | while IFS= read -r p; do
+              cp "$p" "build/logs/$(echo "$p" | tr / _)"
+            done
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: intel-wine-build-logs
+          path: build/logs/
+          if-no-files-found: warn
