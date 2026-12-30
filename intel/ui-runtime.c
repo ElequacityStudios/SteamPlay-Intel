@@ -48,6 +48,7 @@ int np_ui_transform(unsigned char *raw, size_t size) {
 
 #ifndef NP_UI_TRANSFORM_ONLY
 #include <stdatomic.h>
+#include "backend-mode.h"
 #include <stdarg.h>
 #include <unistd.h>
 #include <fcntl.h>
@@ -90,7 +91,7 @@ static int reader_ready(void) {
     return !_NSGetExecutablePath(path,&cap) && helper_path(path);
 }
 static int target_path(const char *path) {
-    static const char leaf[] = "steamui/chunk~5ad53110ba.js";
+    static const char leaf[] = "chunk~5ad53110ba.js";
     if (!path || !reader_ready()) return 0;
     const char *p = strrchr(path,'/');
     size_t n = strlen(path), len = sizeof(leaf)-1;
@@ -150,8 +151,10 @@ static int can_patch(const char *path,int flags) {
 static int hook_open(const char *path,int flags,...) {
     mode_t mode=0;
     if (flags&O_CREAT) {va_list ap;va_start(ap,flags);mode=(mode_t)va_arg(ap,int);va_end(ap);}
+    if (!can_patch(path,flags))
+        return (flags&O_CREAT) ? open(path,flags,mode) : open(path,flags);
     int fd=raw_open(path,flags,mode);
-    if (fd<0 || !can_patch(path,flags)) return fd;
+    if (fd<0) return fd;
     int patched=patched_fd(fd,flags);
     if (patched<0) return fd;
     close(fd);return patched;
@@ -159,8 +162,10 @@ static int hook_open(const char *path,int flags,...) {
 static int hook_openat(int dir,const char *path,int flags,...) {
     mode_t mode=0;
     if (flags&O_CREAT) {va_list ap;va_start(ap,flags);mode=(mode_t)va_arg(ap,int);va_end(ap);}
+    if (!can_patch(path,flags))
+        return (flags&O_CREAT) ? openat(dir,path,flags,mode) : openat(dir,path,flags);
     int fd=raw_openat(dir,path,flags,mode);
-    if (fd<0 || !can_patch(path,flags)) return fd;
+    if (fd<0) return fd;
     int patched=patched_fd(fd,flags);
     if (patched<0) return fd;
     close(fd);return patched;
@@ -185,7 +190,7 @@ static FILE *hook_fopen(const char *path,const char *mode) {
  * No global environment changes and no system-library code patching. */
 static int keep_insert(const char *path) {
     const char *active=getenv("STEAMPLAY_INTEL_ACTIVE_EXE");
-    return path && ((active && !strcmp(path,active)) || helper_path(path));
+    return path && ((active && !strcmp(path,active)) || (np_backend_enabled() && helper_path(path)));
 }
 static int clean_env(const char *path,char *const envp[],char ***out) {
     *out=NULL;

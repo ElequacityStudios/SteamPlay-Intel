@@ -348,6 +348,7 @@ def install(pin=False, runtime_ui=False):
                 atomic_copy(BACKUP / active_record["backup"], STATE / "steam_osx.original")
                 atomic_copy(client, STATE / "steam_osx.signed")
                 (STATE / "client-handoff.txt").write_text(active_record["original"] + "\n" + active_record["patched"] + "\n")
+                (STATE / "backend-mode").write_text("ui-only\n")
             stopped()
             if any(sha(Path(item["path"])) != item["original"] for item in info):
                 raise RuntimeError("Steam files changed while staging.")
@@ -378,9 +379,24 @@ def install(pin=False, runtime_ui=False):
         else:
             print("Steam updates remain enabled and may replace modified files.")
 
+def set_backend_mode(enabled):
+    stopped()
+    if not MANIFEST.is_file():
+        raise RuntimeError("Integration is not installed.")
+    mode = STATE / "backend-mode"
+    fd, filename = tempfile.mkstemp(prefix=".backend-mode.", dir=STATE)
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write("backend\n" if enabled else "ui-only\n")
+        os.replace(filename, mode)
+    finally:
+        if os.path.exists(filename):
+            os.unlink(filename)
+    print("INTEL_NATIVE_BACKEND_MODE", "backend" if enabled else "ui-only")
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("operation", choices=("install", "repair-pin-client", "repair-upstream", "restore", "status"))
+    parser.add_argument("operation", choices=("install", "repair-pin-client", "repair-upstream", "restore", "status", "ui-only", "enable-backend"))
     args = parser.parse_args()
     if args.operation == "install":
         install()
@@ -390,10 +406,14 @@ def main():
         repair(runtime_ui=True)
     elif args.operation == "restore":
         restore()
+    elif args.operation in ("ui-only", "enable-backend"):
+        set_backend_mode(args.operation == "enable-backend")
     else:
         if not MANIFEST.is_file():
             print("INTEL_NATIVE_NOT_INSTALLED")
             return
+        mode_path = STATE / "backend-mode"
+        print("INTEL_NATIVE_BACKEND_MODE", "backend" if mode_path.is_file() and mode_path.read_text() == "backend\n" else "ui-only")
         for config in (CFG, INNER_CFG):
             enabled = config.is_file() and any(line.strip() == "BootStrapperInhibitUpdateOnLaunch=enable" for line in config.read_text(errors="replace").splitlines())
             print("INTEL_NATIVE_UPDATE_CONFIG", "outer" if config == CFG else "inner", "enabled" if enabled else "absent")

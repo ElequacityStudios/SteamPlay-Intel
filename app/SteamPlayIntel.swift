@@ -49,6 +49,7 @@ final class InstallerModel: ObservableObject {
     @Published var diagnostics = ""
     @Published var lastOperation = ""
     @Published var installed = false
+    @Published var backendEnabled = false
     @Published var ready = false
     @Published var hasError = false
     @Published var steamPresent = FileManager.default.fileExists(atPath: "/Applications/Steam.app")
@@ -74,6 +75,7 @@ final class InstallerModel: ObservableObject {
             steamRunning = NSWorkspace.shared.runningApplications.contains { $0.executableURL?.lastPathComponent == "steam_osx" }
             installed = status.output.contains("NATIVE_INSERT_DECLARED True") &&
                 !status.output.contains("INTEL_NATIVE_NOT_INSTALLED")
+            backendEnabled = status.output.contains("INTEL_NATIVE_BACKEND_MODE backend")
             // A successful installation or hook test is NOT a working game runner.
             let live = status.output.components(separatedBy: "\n").filter { $0.hasPrefix("NATIVE_CURRENT_SESSION ") }.joined(separator: "\n")
             ready = live.contains("INTEL_LIVE_GET_TOOLS_OK") && live.contains("INTEL_LIVE_RUNTIME_UI_SERVED") &&
@@ -86,7 +88,7 @@ final class InstallerModel: ObservableObject {
             } else if ready {
                 message = "Tool-list service responded. Game launching remains experimental."
             } else if installed {
-                message = "Installed — live compatibility service not verified."
+                message = backendEnabled ? "Installed — experimental backend not verified." : "Installed — UI-only diagnostic mode."
             } else {
                 message = "Not installed."
             }
@@ -116,6 +118,7 @@ struct ContentView: View {
     @State private var installConfirm = false
     @State private var restoreConfirm = false
     @State private var showDetails = false
+    @State private var backendConfirm = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
@@ -160,6 +163,15 @@ struct ContentView: View {
                 Spacer()
                 Button("Support folder") { model.openSupportFolder() }
             }
+            HStack {
+                Text(model.backendEnabled ? "Experimental native hooks enabled" : "UI-only diagnostic mode")
+                    .font(.caption).foregroundStyle(.secondary)
+                Spacer()
+                Button(model.backendEnabled ? "Disable native hooks" : "Test native hooks…") {
+                    if model.backendEnabled { model.perform("ui-only") }
+                    else { backendConfirm = true }
+                }.disabled(model.busy || !model.installed || model.steamRunning)
+            }
             DisclosureGroup("Local diagnostics", isExpanded: $showDetails) {
                 VStack(alignment: .trailing, spacing: 8) {
                     ScrollView {
@@ -188,7 +200,13 @@ struct ContentView: View {
             Button("Install / Repair") { model.perform("repair-upstream") }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("Quit Steam first. The installer will back up the client, locally sign the required executable and temporarily inhibit Steam client updates. The current backend is not production-ready.")
+            Text("Quit Steam first. Installation starts in UI-only diagnostic mode, with native hooks disabled. The installer backs up Steam files and temporarily inhibits client updates.")
+        }
+        .confirmationDialog("Enable experimental native hooks?", isPresented: $backendConfirm, titleVisibility: .visible) {
+            Button("Enable for next Steam launch") { model.perform("enable-backend") }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("This activates the unverified native backend, which may crash or hang Steam. Quit Steam first; you can return to UI-only mode after closing it.")
         }
         .confirmationDialog("Restore original Steam files?", isPresented: $restoreConfirm, titleVisibility: .visible) {
             Button("Restore", role: .destructive) { model.perform("restore") }

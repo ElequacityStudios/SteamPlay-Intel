@@ -86,6 +86,7 @@ done:
 
 #ifndef NP_STARTUP_SWAP_ONLY
 #include <mach-o/dyld.h>
+#include "backend-mode.h"
 #include <pthread.h>
 static pthread_mutex_t lock=PTHREAD_MUTEX_INITIALIZER;
 static int prepared;
@@ -127,7 +128,7 @@ static int load_record(char original[65],char patched[65],char old[PATH_MAX],cha
     return valid_hash(original) && valid_hash(patched);
 }
 int np_startup_before_exec(const char *path) {
-    if(!allowed(path))return 0;
+    if(!allowed(path) || !np_backend_enabled())return 0;
     pthread_mutex_lock(&lock);
     if(prepared){pthread_mutex_unlock(&lock);return 0;}
     prepared=1;

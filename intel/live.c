@@ -3,6 +3,7 @@
  * SpecifyCompatTool remains deliberately unimplemented until request layout
  * and native mapping are validated in the real client. */
 #include "gate.h"
+#include "backend-mode.h"
 #include "webui.h"
 #include "intel-webui-profile.h"
 #include "macho.h"
@@ -128,6 +129,10 @@ static void *worker(void *unused) {
     lookup_tool = (lookup_fn)site;
     NP_LOG("INTEL_LIVE_PROFILE_VALIDATED");
     np_ui_enable();
+    if (!np_backend_enabled()) {
+        NP_LOG("INTEL_LIVE_UI_ONLY_MODE");
+        return NULL;
+    }
     uint32_t flags = 0;
     if (csops(getpid(), 0, &flags, sizeof(flags)) != 0) {
         NP_ERR("INTEL_LIVE_CODESIGN_STATUS_UNAVAILABLE errno=%d", errno);
@@ -189,7 +194,7 @@ static void start_trial(void) {
        before Steam verifies its installation. Runtime signing guard remains. */
     np_startup_restore(expected);
     const char *runtime_ui = getenv("STEAMPLAY_INTEL_RUNTIME_UI");
-    if (runtime_ui && !strcmp(runtime_ui,"1")) {
+    if (runtime_ui && !strcmp(runtime_ui,"1") && np_backend_enabled()) {
         NP_LOG("INTEL_LIVE_SELECTIVE_CHILD_INSERT");
     } else if (unsetenv("DYLD_INSERT_LIBRARIES") != 0) {
         NP_ERR("INTEL_LIVE_CHILD_ENV_CLEANUP_FAILED");
