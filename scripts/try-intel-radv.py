@@ -1,0 +1,146 @@
+#!/usr/bin/env python3
+"""Local-only native RADV D3D12 experiment for the installed RDNA4 driver.
+No kernel, EFI, driver, native Steam or existing renderer changes.
+"""
+import ctypes
+import fcntl
+import importlib.util
+import json
+import os
+from pathlib import Path, PurePosixPath
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+
+ROOT=Path(__file__).resolve().parent
+def load(name,path):
+    spec=importlib.util.spec_from_file_location(name,ROOT/path)
+    module=importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
+    return module
+bridge=load("bridge","install-intel-bridge.py")
+prefixes=load("prefixes","prefix-manager.py")
+deps=load("release_deps","release_deps.py")
+BUNDLE=Path("/Library/GPUBundles/AMDRadeonRDNA4MTLDriver.bundle/Contents")
+ICD=BUNDLE/"Resources/radeon_icd.json"
+DRIVER=BUNDLE/"Frameworks/libvulkan_radeon.dylib"
+PACKAGES=[
+    ("https://github.com/doitsujin/dxvk/releases/download/v3.2.1/dxvk-3.2.1.tar.gz",
+     "18798917339c189a6b310f7f72a52fb85bbffc3b2c947b7934b5d271e522405c",["dxgi.dll"]),
+    ("https://github.com/HansKristian-Work/vkd3d-proton/releases/download/v3.2/vkd3d-proton-3.2.tar.zst",
+     "48c7bec7ce0846d045d97998a66a9d1a34bc7643ef6dae75a3cb81e810d8d9b",["d3d12.dll","d3d12core.dll"]),
+]
+def stopped():
+    bridge.stopped()
+    if prefixes.steam_running(): raise RuntimeError("Quit Steam before installing the RADV test.")
+
+def probe():
+    if not ICD.is_file() or not DRIVER.is_file():
+        raise RuntimeError("RDNA4 native RADV library/manifest not installed. Leave the kernel driver alone.")
+    candidates=[Path("/opt/local/lib/libvulkan.1.dylib"),Path("/opt/local/lib/libvulkan.dylib")]
+    loader=next((p.resolve() for p in candidates if p.is_file()),None)
+    info=Path("/opt/local/bin/vulkaninfo")
+    if loader is None or not info.is_file():
+        raise RuntimeError("Install MacPorts vulkan-tools (sudo port install vulkan-tools), then rerun.")
+    from macho_intel import intel_slice
+    intel_slice(loader)
+    intel_slice(DRIVER)
+    # Check exported entry points Wine uses for direct driver loading.
+    lib=ctypes.CDLL(str(loader))
+    for symbol in ("vkGetInstanceProcAddr","vkGetDeviceProcAddr","vkCreateMetalSurfaceEXT"):
+        if not getattr(lib,symbol,None): raise RuntimeError("Vulkan loader missing "+symbol)
+    env=dict(os.environ,VK_DRIVER_FILES=str(ICD),VK_ICD_FILENAMES=str(ICD))
+    for k in ("VK_ADD_DRIVER_FILES","VK_LOADER_DRIVERS_SELECT","VK_LOADER_DRIVERS_DISABLE",
+              "VK_INSTANCE_LAYERS","VK_LAYER_PATH","VK_ADD_LAYER_PATH"):
+        env.pop(k,None)
+    report=bridge.SUP/"radv-native-vulkaninfo.txt"
+    bridge.SUP.mkdir(parents=True,exist_ok=True)
+    with report.open("w") as out:
+        p=subprocess.run([str(info)],env=env,stdout=out,stderr=subprocess.STDOUT,timeout=90)
+    raw=report.read_text(errors="replace")
+    for line in raw.splitlines():
+        if re.search(r"^\s*(deviceName|driverName|apiVersion|robustBufferAccess2|nullDescriptor|sparseBinding|descriptorBuffer|descriptorHeap)\s*=",line):
+            print(line.strip())
+    if p.returncode: raise RuntimeError("Native Vulkan probe failed; see "+str(report))
+    if not re.search(r"deviceName\s*=.*(?:Radeon|RADV|AMD)",raw,re.I):
+        raise RuntimeError("Native Radeon device not detected.")
+    for feature in ("robustBufferAccess2","nullDescriptor"):
+        if not re.search(r"\b"+feature+r"\s*=\s*true\b",raw,re.I):
+            raise RuntimeError("Native RADV lacks "+feature+"; no renderer installed.")
+    if "VK_EXT_metal_surface" not in raw:
+        raise RuntimeError("RADV window presentation extension missing.")
+    print("INTEL_RADV_NATIVE_PROBE_OK",flush=True)
+    return loader
+
+def extract(archive,stage,names,temp):
+    if archive.name.endswith(".zst"):
+        zstd=shutil.which("zstd",path="/opt/local/bin:/usr/bin:/bin")
+        if not zstd: raise RuntimeError("Install MacPorts zstd.")
+        unpacked=temp/"vkd3d.tar"
+        with unpacked.open("wb") as out:
+            subprocess.run([zstd,"-dc",str(archive)],stdout=out,check=True)
+        archive=unpacked
+    with tarfile.open(archive,"r:*") as t:
+        for name in names:
+            members=[m for m in t.getmembers() if m.isfile() and tuple(PurePosixPath(m.name).parts[-2:]) in (("x64",name),("x86_64",name),("x86_64-windows",name))]
+            if len(members)!=1 or not 0<members[0].size<128*1024*1024:
+                raise RuntimeError("Unexpected upstream archive layout: "+name)
+            dest=stage/"x86_64-windows"/name
+            with t.extractfile(members[0]) as src,dest.open("wb") as dst:
+                shutil.copyfileobj(src,dst)
+            if bridge.machine(dest)!=0x8664: raise RuntimeError("Wrong PE architecture: "+name)
+
+def main():
+    if sys.argv[1:]: raise RuntimeError("No arguments needed.")
+    stopped()
+    bridge.check_tool()
+    runner=bridge.TOOL/"run.py"
+    if runner.is_symlink() or not runner.is_file(): raise RuntimeError("Packaged runner not found.")
+    loader=probe()
+    root=bridge.RUNTIME/"lib/renderers"
+    target=root/"radv-test"
+    if root.is_symlink() or target.is_symlink(): raise RuntimeError("Unexpected renderer symlink.")
+    if target.exists(): raise RuntimeError("Local RADV overlay already installed; not overwriting.")
+    root.mkdir(parents=True,exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="radv-stage-",dir=root) as td:
+        temp=Path(td)
+        stage=temp/"overlay"
+        (stage/"x86_64-windows").mkdir(parents=True)
+        for url,sha,names in PACKAGES:
+            archive=deps.download(url,url.rsplit("/",1)[1],lambda p,sha=sha:bridge.digest(p)==sha)
+            extract(archive,stage,names,temp)
+        (stage/"source.json").write_text(json.dumps({"loader":str(loader),"icd":str(ICD),
+              "sources":[{"url":u,"sha256":s} for u,s,_ in PACKAGES]},indent=2)+"\n")
+        bridge.validate_runner(bridge.RUNNER)
+        stopped()
+        # Verify no game launcher is active for any owned prefix before
+        # publishing a shared runner. No processes are killed here.
+        locks=[]
+        try:
+            for e in prefixes.entries():
+                fd=os.open(Path(e["id"])/".steamplay-intel-session.lock",os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW,0o600)
+                locks.append(fd)
+                fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            stopped()
+            history=bridge.SUP/"runner-backups"
+            history.mkdir(exist_ok=True)
+            backup=Path(tempfile.mkdtemp(prefix="radv-",dir=history))/"run.py"
+            shutil.copy2(runner,backup)
+            os.replace(stage,target)
+            try: bridge.atomic_copy(bridge.RUNNER,runner,0o644)
+            except BaseException:
+                shutil.rmtree(target)
+                raise
+        finally:
+            for fd in locks: os.close(fd)
+    print("INTEL_RADV_D3D12_TEST_INSTALLED")
+    print("Subnautica 2 launch option: STEAMPLAY_INTEL_GRAPHICS=radv-vkd3d")
+    print("Local only: app Repair/Update can replace this test.")
+
+if __name__=="__main__":
+    try: main()
+    except (OSError,ValueError,RuntimeError,tarfile.TarError,subprocess.SubprocessError) as e:
+        print("SteamPlay-Intel:",e,file=sys.stderr)
+        sys.exit(1)

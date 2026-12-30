@@ -62,6 +62,14 @@ with open(os.environ["MOCK_EVENTS"],"a") as f:
             assert os.environ["CX_ACTIVE_GRAPHICS_BACKEND"] == "dxmt"
             assert pathlib.Path(os.environ["WINEDLLPATH_PREPEND"]).is_dir()
             assert not any(a.startswith("STEAMPLAY_INTEL_GRAPHICS=") for a in args)
+        elif "--expect-radv" in args:
+            assert os.environ["CX_LIBVULKAN"].endswith("mock-vulkan-loader.dylib")
+            assert os.environ["VK_DRIVER_FILES"].endswith("radeon_icd.json")
+            assert os.environ["METALVULKAN"]=="0"
+            assert "dxgi,d3d12,d3d12core=n" in os.environ["WINEDLLOVERRIDES"]
+            assert (prefix/"drive_c/windows/system32/d3d12.dll").read_bytes()==b"native-radv"
+            assert (prefix/"drive_c/windows/syswow64/d3d9.dll").read_bytes()==b"wine-original"
+            assert not (prefix/"drive_c/windows/system32/metalvulkan.dll").exists()
         elif "--expect-d9vk" in args:
             assert os.environ["CX_LIBVULKAN"].endswith("metalvulkan.so")
             assert "d3d9=n" in os.environ["WINEDLLOVERRIDES"]
@@ -238,6 +246,19 @@ def check(runner):
         assert not (data/".steamplay-intel-renderer-active").exists()
         print("INTEL_D9VK_TEST_RESTORE_OK")
         print("INTEL_D9VK_PREFIX_SHUTDOWN_OK")
+        native=runtime/"lib/renderers/radv-test"
+        (native/"x86_64-windows").mkdir(parents=True)
+        for name in ("dxgi.dll","d3d12.dll","d3d12core.dll"):
+            (native/"x86_64-windows"/name).write_bytes(b"native-radv")
+        loader=root/"mock-vulkan-loader.dylib"
+        icd=root/"radeon_icd.json"
+        loader.touch(); icd.touch()
+        (native/"source.json").write_text(json.dumps({"loader":str(loader),"icd":str(icd)}))
+        radv=call("run",root/"game.exe","STEAMPLAY_INTEL_GRAPHICS=radv-vkd3d","--expect-radv")
+        assert radv.returncode==0,radv
+        assert (data/"pfx/drive_c/windows/system32/d3d12.dll").read_bytes()==b"wine-original"
+        assert not (data/".steamplay-intel-renderer-active").exists()
+        print("INTEL_RADV_TEST_RESTORE_OK")
         failed=call("run",root/"game.exe","STEAMPLAY_INTEL_GRAPHICS=vkd3d","--expect-vkd3d","--game-fail")
         assert failed.returncode==19,failed
         assert (data/"pfx/drive_c/windows/system32/d3d12.dll").read_bytes()==b"wine-original"

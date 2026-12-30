@@ -101,6 +101,8 @@ def package(resources):
         # Unverified local D9VK test binaries are never included in an app build.
         local_test=stage/"runtime/lib/renderers/d9vk-test"
         if local_test.exists(): shutil.rmtree(local_test)
+        radv_test=stage/"runtime/lib/renderers/radv-test"
+        if radv_test.exists(): shutil.rmtree(radv_test)
         (stage/"bridge").mkdir()
         shutil.copy2(TOOL/"bridge/steam.exe",stage/"bridge/steam.exe")
         for rel in ("compatibilitytool.vdf","toolmanifest.vdf",MARKER):

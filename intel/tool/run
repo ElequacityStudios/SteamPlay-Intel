@@ -347,23 +347,36 @@ class Runner:
         self.mark("GRAPHICS_ORIGINALS_RESTORED")
 
     def stage_metalvulkan(self, backend):
-        overlay=self.runtime/"lib/renderers/metalvulkan"
+        native=backend=="radv-vkd3d"
+        overlay=self.runtime/("lib/renderers/radv-test" if native else "lib/renderers/metalvulkan")
         unix=self.runtime/"lib/wine/x86_64-unix"
         module=unix/"metalvulkan.so"
         manifest=unix/"metalvulkan/MoltenVK_icd.json"
         mvk=unix/"metalvulkan/libMoltenVK.dylib"
-        if not all(p.is_file() for p in (module,manifest,mvk)):
+        if native:
+            # Local test: use the installed RDNA4 ICD through Khronos's loader.
+            # Do not let MetalVulkan's shim redirect the driver to MoltenVK.
+            config=overlay/"source.json"
+            if config.is_symlink() or not config.is_file():
+                raise LaunchError("Install the local RADV test first",66)
+            selected=json.loads(config.read_text())
+            module=Path(selected["loader"])
+            manifest=Path(selected["icd"])
+            if not module.is_absolute() or not manifest.is_absolute() or not all(p.is_file() for p in (module,manifest)):
+                raise LaunchError("RADV Vulkan loader or ICD no longer installed",66)
+        elif not all(p.is_file() for p in (module,manifest,mvk)):
             raise LaunchError("MetalVulkan is missing; install the graphics-enabled app update",66)
         pairs=[]
         names=["d3d9"] if backend=="d9vk" else ["d3d9","dxgi","d3d11","d3d10core"]
         if backend=="d9vk": overlay=self.runtime/"lib/renderers/d9vk-test"
         for arch,folder in (("x86_64-windows","system32"),("i386-windows","syswow64")):
-            selected=list(names)
+            if native and folder!="system32": continue
+            selected=["dxgi","d3d12","d3d12core"] if native else list(names)
             if backend=="vkd3d" and folder=="system32":
                 selected+=["d3d12","d3d12core"]
             for name in selected:
                 pairs.append((overlay/arch/(name+".dll"),folder+"/"+name+".dll"))
-            if backend!="d9vk":
+            if backend!="d9vk" and not native:
                 pairs.append((self.runtime/"lib/wine"/arch/"metalvulkan.dll",folder+"/metalvulkan.dll"))
         for source,relative in pairs:
             if not source.is_file(): raise LaunchError("Graphics component missing: "+str(source),66)
@@ -393,6 +406,7 @@ class Runner:
         for src,relative in pairs: atomic_copy(src,self.graphics_target(relative))
         overrides="d3d9=n" if backend=="d9vk" else "d3d9,dxgi,d3d11,d3d10core=n;metalvulkan=b"
         if backend=="vkd3d": overrides+=";d3d12,d3d12core=n"
+        if native: overrides="dxgi,d3d12,d3d12core=n"
         self.env["WINEDLLOVERRIDES"] += ";"+overrides
         # WineCX's Vulkan entry point uses CX_LIBVULKAN only when wined3d
         # is selected internally; the native DLL overrides provide D3D.
@@ -401,7 +415,13 @@ class Runner:
                         VK_ICD_FILENAMES=str(manifest), METALVULKAN_DEBUG="1",
                         METALSHARP_MSC="0", MVK_CONFIG_ENABLE_EXPERIMENTAL_RAY_TRACING="0")
         self.env.pop("VK_ADD_DRIVER_FILES",None)
-        cache=self.data/("graphics-cache/d9vk-test" if backend=="d9vk" else "graphics-cache")
+        if native:
+            self.env["METALVULKAN"]="0"
+            self.env.pop("VK_LOADER_DRIVERS_SELECT",None)
+            self.env.pop("VK_LOADER_DRIVERS_DISABLE",None)
+            self.env.setdefault("VKD3D_CONFIG","no_descriptor_heap")
+            self.env.setdefault("VKD3D_DISABLE_EXTENSIONS","VK_EXT_mesh_shader,VK_NV_raw_access_chains")
+        cache=self.data/("graphics-cache/radv-test" if native else "graphics-cache/d9vk-test" if backend=="d9vk" else "graphics-cache")
         cache.mkdir(parents=True,exist_ok=True)
         if cache.is_symlink(): raise LaunchError("Unexpected graphics cache symlink")
         self.env.setdefault("DXVK_LOG_PATH",str(cache))
@@ -432,7 +452,7 @@ class Runner:
             self.mark("D9VK_CACHE_CONFIGURED")
             self.mark("D9VK_CACHE_FILES_BEFORE="+str(len(list(cache.glob("*.dxvk-cache")))))
         self.env.setdefault("VKD3D_SHADER_CACHE_PATH",str(cache))
-        self.mark("METALVULKAN=v14.1")
+        self.mark("RADV_NATIVE_D3D12=dxvk-3.2.1+vkd3d-3.2" if native else "METALVULKAN=v14.1")
 
     def configure_graphics(self):
         # macOS Steam passes launch options as trailing arguments. Only
@@ -445,8 +465,8 @@ class Runner:
             else:
                 remaining.append(arg)
         self.args = remaining
-        if requested not in ("auto", "dxmt", "dxvk", "vkd3d", "d9vk", "wined3d"):
-            raise LaunchError("Invalid STEAMPLAY_INTEL_GRAPHICS (use auto, dxmt, dxvk, vkd3d, d9vk or wined3d)", 64)
+        if requested not in ("auto", "dxmt", "dxvk", "vkd3d", "d9vk", "radv-vkd3d", "wined3d"):
+            raise LaunchError("Invalid STEAMPLAY_INTEL_GRAPHICS (use auto, dxmt, dxvk, vkd3d, d9vk, radv-vkd3d or wined3d)", 64)
         # First experimental rollout: ULTRAKILL has a known D3D11 renderer.
         # All other apps keep the tested baseline unless explicitly opted in.
         defaults={"1229490":"dxmt","220":"wined3d","1962700":"vkd3d"}
@@ -474,7 +494,7 @@ class Runner:
                         raise LaunchError("Unexpected winemetal prefix file")
                 self.env["WINEDLLPATH_PREPEND"] = str(overlay)
         self.graphics_backend = backend
-        if backend in ("dxvk","vkd3d","d9vk"):
+        if backend in ("dxvk","vkd3d","d9vk","radv-vkd3d"):
             self.stage_metalvulkan(backend)
         else:
             self.env["CX_ACTIVE_GRAPHICS_BACKEND"] = backend
@@ -560,7 +580,7 @@ class Runner:
                     # Only Steam Stop/cancellation of an exclusive game owns
                     # the right to stop the server. Normal setup/game exits
                     # must not kill sibling Wine processes or services.
-                    if self.graphics_backend=="d9vk" and self.graphics_journal.is_dir():
+                    if self.graphics_backend in ("d9vk","radv-vkd3d") and self.graphics_journal.is_dir():
                         self.finish_d9vk_session()
                     elif CANCELLED:
                         try: subprocess.run([str(self.server), "-k"], env=self.maintenance, stdout=self.log, stderr=self.log, timeout=15)
