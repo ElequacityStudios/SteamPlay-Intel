@@ -1,0 +1,128 @@
+#!/usr/bin/env python3
+"""Synthetic integration test: real subprocess/locking and mocked Wine executables.
+No Steam data, Wine installation, or network access required.
+"""
+import os
+from pathlib import Path
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+FAKE = r'''#!{python}
+import os, pathlib, sys, time
+args = sys.argv[1:]
+prefix = pathlib.Path(os.environ["WINEPREFIX"])
+with open(os.environ["MOCK_EVENTS"],"a") as f:
+    if pathlib.Path(sys.argv[0]).name == "wineserver":
+        f.write("server " + " ".join(args) + "\n")
+        sys.exit(0)
+    if args[0] == "wineboot":
+        f.write("boot\n")
+        assert "SteamGameId" not in os.environ
+        (prefix / "drive_c/windows/syswow64").mkdir(parents=True,exist_ok=True)
+        for name in ("system.reg","user.reg"): (prefix/name).touch()
+        sys.exit(0)
+    if args[0] == "winepath":
+        print("converted-path")
+        sys.exit(0)
+    shim = args[0].lower().endswith("steam.exe")
+    if shim: args = args[1:]
+    evaluator = args[0].lower().endswith("iscriptevaluator.exe")
+    if evaluator:
+        assert pathlib.Path.cwd() == pathlib.Path(os.environ["STEAM_COMPAT_CLIENT_INSTALL_PATH"])
+        if "--get-current-step" in args:
+            assert not shim
+            f.write("poll\n")
+            print("progress-output")
+            sys.exit(0)
+        assert shim
+        f.write("installer-start\n")
+    else:
+        assert shim
+        f.write("game-start\n")
+if evaluator:
+    if "--fail" in args: sys.exit(7)
+    deadline=time.monotonic()+120
+    while not pathlib.Path(os.environ["MOCK_RELEASE"]).exists():
+        if time.monotonic()>deadline: sys.exit(90)
+        time.sleep(.05)
+    with open(os.environ["MOCK_EVENTS"],"a") as f: f.write("installer-end\n")
+    print("installer-output")
+else:
+    if "--hold" in args: time.sleep(120)
+    print("game-output")
+'''
+
+def check(runner):
+    with tempfile.TemporaryDirectory(prefix="intel-runner-test-") as temp:
+        root=Path(temp); tool=root/"tool"; tool.mkdir()
+        shutil.copyfile(runner,tool/"run")
+        runtime=tool/"runtime"
+        for name in ("wine","wineserver"):
+            path=runtime/"bin"/name; path.parent.mkdir(parents=True,exist_ok=True)
+            path.write_text(FAKE.format(python=sys.executable)); path.chmod(0o755)
+        for rel in ("bridge/steam.exe","bridge/steamclient.dll","bridge/steamclient64.dll","bridge/tier0_s64.dll","bridge/vstdlib_s64.dll","bridge/legacycompat/Steam.dll","runtime/lib/wine/i386-windows/lsteamclient.dll","runtime/lib/wine/x86_64-windows/lsteamclient.dll","runtime/lib/wine/x86_64-unix/lsteamclient.so"):
+            path=tool/rel; path.parent.mkdir(parents=True,exist_ok=True); path.write_bytes(b"mock")
+        client=root/"Steam Client"; (client/"legacycompat").mkdir(parents=True)
+        (client/"steamclient.dylib").touch(); evaluator=client/"legacycompat/iscriptevaluator.exe"; evaluator.touch()
+        data=root/"compatdata/12345"; events=root/"events"; events.touch(); release=root/"release"
+        env=dict(os.environ,STEAM_COMPAT_DATA_PATH=str(data),STEAM_COMPAT_CLIENT_INSTALL_PATH=str(client),STEAM_COMPAT_APP_ID="12345",SteamAppId="12345",SteamGameId="12345",MOCK_EVENTS=str(events),MOCK_RELEASE=str(release))
+        cmd=[sys.executable,str(tool/"run")]
+        def call(*args): return subprocess.run(cmd+list(map(str,args)),env=env,capture_output=True,text=True,timeout=60)
+        def until(text):
+            deadline=time.monotonic()+60
+            while text not in events.read_text():
+                assert time.monotonic()<deadline, events.read_text()
+                time.sleep(.05)
+        setup=subprocess.Popen(cmd+["run",str(evaluator),r"legacycompat\evaluatorscript_12345.vdf"],env=env,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
+        polls=[]
+        try:
+            until("installer-start")
+            for _ in range(3):
+                polls.append(subprocess.Popen(cmd+["run",str(evaluator),"--get-current-step","12345"],env=env,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True))
+            for poll in polls:
+                output,err=poll.communicate(timeout=60)
+                assert poll.returncode==0 and output.strip()=="progress-output",(output,err)
+                assert setup.poll() is None,(setup.poll(),events.read_text())
+            assert "server -k" not in events.read_text()
+            release.touch()
+            output,err=setup.communicate(timeout=60)
+            assert setup.returncode==0 and output.strip()=="installer-output",(output,err)
+        finally:
+            release.touch()
+            for proc in polls+[setup]:
+                if proc.poll() is None: proc.terminate(); proc.wait(timeout=20)
+        failed=call("run",evaluator,"--fail")
+        assert failed.returncode==7,failed
+        game=call("waitforexitandrun",root/"Game Folder/game.exe")
+        assert game.returncode==0 and game.stdout.strip()=="game-output",game
+        path=call("getcompatpath",root/"Game Folder")
+        assert path.returncode==0 and path.stdout.strip()=="converted-path",path
+        assert call("getcompatpath").stdout.strip()==str(data)
+        lines=events.read_text().splitlines()
+        assert lines.count("boot")==1,lines
+        assert lines.count("poll")==3,lines
+        assert "server -w" in lines and "server -k" not in lines,lines
+        hold=subprocess.Popen(cmd+["run",str(root/"game.exe"),"--hold"],env=env,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
+        try:
+            deadline=time.monotonic()+60
+            while events.read_text().splitlines().count("game-start")<2:
+                assert time.monotonic()<deadline
+                time.sleep(.05)
+            hold.send_signal(signal.SIGTERM)
+            output,err=hold.communicate(timeout=60)
+            assert hold.returncode==143,(hold.returncode,output,err)
+        finally:
+            if hold.poll() is None: hold.kill(); hold.wait()
+        assert events.read_text().splitlines().count("server -k")==1
+        assert call("run",root/"game.exe").returncode==0
+        print("INTEL_RUNNER_CONCURRENT_INSTALLERS_OK")
+        print("INTEL_RUNNER_PREFIX_REUSE_OK")
+        print("INTEL_RUNNER_STDOUT_AND_EXIT_STATUS_OK")
+        print("INTEL_RUNNER_GAME_CANCELLATION_OK")
+
+if __name__=="__main__":
+    check(Path(sys.argv[1]))

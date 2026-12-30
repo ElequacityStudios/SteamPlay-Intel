@@ -198,7 +198,9 @@ if not seen:
 tool = steam / "compatibilitytools.d/steamplay-intel-proton"
 runner = tool / "run"
 if runner.is_file():
-    print("NATIVE_RUNNER_STEAMWORKS_ENABLED", "INTEL_BRIDGE_SHIM_LAUNCH" in runner.read_text(errors="replace"))
+    runner_text = runner.read_text(errors="replace")
+    print("NATIVE_RUNNER_STEAMWORKS_ENABLED", 'self.mark("SHIM_LAUNCH")' in runner_text or "INTEL_BRIDGE_SHIM_LAUNCH" in runner_text)
+    print("NATIVE_RUNNER_INSTALLER_CONCURRENCY", 'self.kind == "progress"' in runner_text)
 for rel in ("steam.exe", "steamclient.dll", "steamclient64.dll", "tier0_s64.dll", "vstdlib_s64.dll", "legacycompat/Steam.dll"):
     print("NATIVE_BRIDGE_FILE", rel, (tool / "bridge" / rel).is_file())
 for name in ("Steam.dll", "SteamService.exe", "iscriptevaluator.exe", "steamclient.dll", "steamclient64.dll", "GameOverlayRenderer64.dll"):

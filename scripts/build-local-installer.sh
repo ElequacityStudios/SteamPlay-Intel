@@ -69,6 +69,7 @@ for script in install-intel-native.py diagnose-intel-native.py inspect-intel-liv
     cp "scripts/$script" "$app/Contents/Resources/"
 done
 cp intel/tool/run "$app/Contents/Resources/intel-run.sh"
+cp tests/test-intel-runner.py "$app/Contents/Resources/test-intel-runner.py"
 cp notproton/app/Sources/NotProtonApp/Resources/valve-packages.manifest "$app/Contents/Resources/"
 cp "$work/webui/libsteamplay-intel-live.dylib" "$app/Contents/Resources/"
 /usr/bin/codesign -f -s - "$app/Contents/Resources/libsteamplay-intel-live.dylib"

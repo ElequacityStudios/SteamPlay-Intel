@@ -1,129 +1,266 @@
-#!/bin/bash
-# SteamPlay-Intel native Steamworks bridge. Based on NotProton's compat_run.sh
-# at df2f23a71bd42151e9aec923b1a01e50efcb8505 (GPL-3.0).
-set -euo pipefail
-TOOL="$(cd "$(dirname "$0")" && pwd -P)"
-RUNTIME="$TOOL/runtime"
-WINE="$RUNTIME/bin/wine"
-SERVER="$RUNTIME/bin/wineserver"
-BRIDGE="$TOOL/bridge"
-verb="${1:-}"
-if [ "$#" -gt 0 ]; then shift; fi
-case "$verb" in
-    getcompatpath) printf '%s\n' "${STEAM_COMPAT_DATA_PATH:?missing Steam compatibility data path}"; exit 0 ;;
-    run|waitforexitandrun) ;;
-    *) echo "Unsupported compatibility verb: $verb" >&2; exit 64 ;;
-esac
-test -x "$WINE"
-test -x "$SERVER"
-test "$#" -gt 0
-: "${STEAM_COMPAT_DATA_PATH:?missing Steam compatibility data path}"
-case "$STEAM_COMPAT_DATA_PATH" in /*) ;; *) exit 64;; esac
-export WINEPREFIX="$STEAM_COMPAT_DATA_PATH/pfx"
-export WINEARCH=win64 WINELOADER="$WINE" WINESERVER="$SERVER"
-export PATH="$RUNTIME/bin:$PATH"
-export CX_ACTIVE_GRAPHICS_BACKEND="${CX_ACTIVE_GRAPHICS_BACKEND:-wined3d}"
-export WINEMSYNC="${WINEMSYNC:-0}"
-export WINEDEBUG="${WINEDEBUG:-err+all,fixme-all,+steamclient,+steam}"
-mkdir -p "$STEAM_COMPAT_DATA_PATH"
-marker="$STEAM_COMPAT_DATA_PATH/.steamplay-intel"
-if [ -e "$WINEPREFIX" ] && [ ! -f "$marker" ]; then
-    echo "Refusing to modify existing unmarked prefix: $WINEPREFIX" >&2; exit 65
-fi
-if [ ! -f "$marker" ]; then printf '%s\n' steamplay-intel-v1 > "$marker"; fi
-# Record every invocation before acquiring a lock. This distinguishes a
-# native Steam rejection from an error inside our runner.
-printf '%s verb=%s pid=%s\n' "$(date +%s)" "$verb" "$$" >> "$STEAM_COMPAT_DATA_PATH/steamplay-intel-invocations.log"
-# Prevent concurrent launches of the same owned prefix. A stale lock from a
-# dead runner is recoverable; never kill a live owner just to launch again.
-lock="$STEAM_COMPAT_DATA_PATH/.steamplay-intel-launch"
-if ! mkdir "$lock" 2>/dev/null; then
-    owner="$(cat "$lock/pid" 2>/dev/null || true)"
-    case "$owner" in
-        '$') # v0.1.8 wrote a literal dollar sign; repair it only when Steam is stopped.
-            echo "Invalid lock left by v0.1.8; use Repair." >&2; exit 75;;
-        ''|*[!0-9]*) echo "Existing launch lock has no verified owner; use Repair." >&2; exit 75;;
-        *) if kill -0 "$owner" 2>/dev/null; then
-               echo "Compatibility runner already active (pid $owner)." >&2; exit 75
-           fi;;
-    esac
-    rm -f "$lock/pid"
-    rmdir "$lock"
-    mkdir "$lock"
-fi
-printf '%s\n' "$$" > "$lock/pid"
-child=""
-cleanup() {
-    status=$?
-    trap - EXIT INT TERM HUP
-    if [ -n "$child" ] && kill -0 "$child" 2>/dev/null; then
-        kill -TERM "$child" 2>/dev/null || true
-    fi
-    # Only the Wine server belonging to the explicitly owned prefix.
-    env -u SteamAppId -u SteamGameId -u STEAM_COMPAT_APP_ID "$SERVER" -k || true
-    rm -f "$lock/pid"
-    rmdir "$lock" 2>/dev/null || true
-    echo "INTEL_BRIDGE_CLEANUP_COMPLETE"
-    exit "$status"
-}
-trap cleanup EXIT
-trap 'exit 143' TERM
-trap 'exit 130' INT
-trap 'exit 129' HUP
-log="$STEAM_COMPAT_DATA_PATH/steamplay-intel-run.log"
-: > "$log"
-exec >> "$log" 2>&1
-echo "INTEL_BRIDGE_LAUNCH_BEGIN"
-appid="${STEAM_COMPAT_APP_ID:-${SteamAppId:-$(basename "$STEAM_COMPAT_DATA_PATH")}}"
-case "$appid" in ''|0|*[!0-9]*) echo "INTEL_BRIDGE_INVALID_APPID"; exit 65;; esac
-export SteamAppId="${SteamAppId:-$appid}" SteamGameId="${SteamGameId:-$appid}"
-export STEAM_COMPAT_APP_ID="$appid"
-echo "INTEL_BRIDGE_APPID=$appid"
-native="$HOME/Library/Application Support/Steam/Steam.AppBundle/Steam/Contents/MacOS"
-if [ ! -f "${STEAM_COMPAT_CLIENT_INSTALL_PATH:-}/steamclient.dylib" ]; then
-    export STEAM_COMPAT_CLIENT_INSTALL_PATH="$native"
-fi
-test -f "$STEAM_COMPAT_CLIENT_INSTALL_PATH/steamclient.dylib"
-for f in steam.exe steamclient.dll steamclient64.dll tier0_s64.dll vstdlib_s64.dll legacycompat/Steam.dll; do
-    test -s "$BRIDGE/$f" || { echo "INTEL_BRIDGE_MISSING $f"; exit 66; }
-done
-# A previous crashed game may have left services alive. Do not indefinitely
-# wait for them before launch. The owned runner lock excludes other launches.
-if [ -d "$WINEPREFIX" ]; then
-    env -u SteamAppId -u SteamGameId -u STEAM_COMPAT_APP_ID "$SERVER" -k || true
-fi
-# Do not identify Wine's prefix maintenance processes as the Steam game.
-env -u SteamAppId -u SteamGameId -u SteamOverlayGameId -u STEAM_COMPAT_APP_ID \
-    "$WINE" wineboot --init
-prefix_steam="$WINEPREFIX/drive_c/Program Files (x86)/Steam"
-wow="$WINEPREFIX/drive_c/windows/syswow64"
-mkdir -p "$prefix_steam"
-test -d "$wow"
-for f in steam.exe steamclient.dll steamclient64.dll tier0_s64.dll vstdlib_s64.dll; do
-    cp -f "$BRIDGE/$f" "$prefix_steam/$f"
-done
-cp -f "$RUNTIME/lib/wine/x86_64-windows/lsteamclient.dll" "$prefix_steam/lsteamclient.dll"
-cp -f "$RUNTIME/lib/wine/x86_64-unix/lsteamclient.so" "$prefix_steam/lsteamclient.so"
-cp -f "$RUNTIME/lib/wine/i386-windows/lsteamclient.dll" "$wow/lsteamclient.dll"
-cp -f "$BRIDGE/legacycompat/Steam.dll" "$wow/Steam.dll"
-export WINEDLLPATH="$prefix_steam:$RUNTIME/lib/wine/x86_64-windows:$RUNTIME/lib/wine/x86_64-unix"
-export WINEDLLOVERRIDES="steamclient=n;steamclient64=n;lsteamclient=b;Steam=n${WINEDLLOVERRIDES:+;$WINEDLLOVERRIDES}"
-echo "INTEL_BRIDGE_PREFIX_STAGED"
-# The shim establishes Steam IPC, native interface and registry state before
-# launching the game. It is not the Windows Steam client.
-shim='C:\Program Files (x86)\Steam\steam.exe'
-echo "INTEL_BRIDGE_SHIM_LAUNCH"
-# A bounded description of the first launch argument, without recording
-# game command lines or possible authentication parameters.
-case "$1" in
-    /*) [ -f "$1" ] && echo "INTEL_BRIDGE_TARGET_UNIX_EXISTS" || echo "INTEL_BRIDGE_TARGET_UNIX_MISSING";;
-    [A-Za-z]:*) echo "INTEL_BRIDGE_TARGET_WINDOWS";;
-    *) echo "INTEL_BRIDGE_TARGET_OTHER";;
-esac
-status=0
-"$WINE" "$shim" "$@" &
-child=$!
-wait "$child" || status=$?
-child=""
-echo "INTEL_BRIDGE_GAME_EXIT=$status"
-exit "$status"
+#!/usr/bin/python3
+# SteamPlay-Intel: shared Steam first-time setup and game launch supervisor.
+# GPL-3.0; lifecycle informed by Valve Proton and NotProton.
+import contextlib
+import fcntl
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+VERSION = "3"
+SHIM = r"C:\Program Files (x86)\Steam\steam.exe"
+STEAM_IDS = ("SteamAppId", "SteamGameId", "SteamOverlayGameId", "STEAM_COMPAT_APP_ID")
+BRIDGE_FILES = ("steam.exe", "steamclient.dll", "steamclient64.dll", "tier0_s64.dll", "vstdlib_s64.dll")
+CANCELLED = 0
+
+class LaunchError(Exception):
+    def __init__(self, message, code=1):
+        super().__init__(message)
+        self.code = code
+
+def cancel(signum, frame):
+    global CANCELLED
+    CANCELLED = signum
+
+def check_cancel():
+    if CANCELLED:
+        raise LaunchError("Cancelled", 128 + CANCELLED)
+
+@contextlib.contextmanager
+def lock(path, exclusive=True, timeout=300):
+    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        deadline = time.monotonic() + timeout
+        mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
+        while True:
+            check_cancel()
+            try:
+                fcntl.flock(fd, mode | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise LaunchError("Timed out waiting for " + path.name, 75)
+                time.sleep(0.1)
+        yield
+    finally:
+        os.close(fd)
+
+def atomic_copy(source, target):
+    if target.is_symlink() or target.parent.is_symlink():
+        raise LaunchError("Unexpected bridge destination symlink: " + target.name)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(prefix=".steamplay-intel-", dir=target.parent)
+    os.close(fd)
+    try:
+        shutil.copyfile(source, name)
+        os.chmod(name, 0o644)
+        os.replace(name, target)
+    finally:
+        if os.path.exists(name): os.unlink(name)
+
+def atomic_text(path, value):
+    fd, name = tempfile.mkstemp(prefix=".steamplay-intel-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w") as out:
+            out.write(value)
+        os.replace(name, path)
+    finally:
+        if os.path.exists(name): os.unlink(name)
+
+def task_type(verb, args):
+    if verb in ("getcompatpath", "getnativepath"): return "path"
+    if verb == "runinprefix": return "utility"
+    target = args[0].strip('"').replace("\\", "/").lower()
+    name = target.rsplit("/", 1)[-1]
+    if name == "iscriptevaluator.exe":
+        if any(a.lower() == "--get-current-step" or a.lower().startswith("--get-current-step=") for a in args[1:]):
+            return "progress"
+        return "installer"
+    if name == "steamservice.exe" and "/legacycompat/" in target:
+        return "utility"
+    return "game"
+
+class Runner:
+    def __init__(self, verb, args):
+        self.verb, self.args = verb, args
+        self.kind = task_type(verb, args)
+        self.tool = Path(__file__).resolve().parent
+        self.runtime = self.tool / "runtime"
+        self.bridge = self.tool / "bridge"
+        self.wine = self.runtime / "bin/wine"
+        self.server = self.runtime / "bin/wineserver"
+        raw = os.environ.get("STEAM_COMPAT_DATA_PATH", "")
+        if not raw or not Path(raw).is_absolute():
+            raise LaunchError("Missing absolute STEAM_COMPAT_DATA_PATH", 64)
+        self.data = Path(raw)
+        self.prefix = self.data / "pfx"
+        self.marker = self.data / ".steamplay-intel"
+        self.log = None
+        self.env = dict(os.environ)
+        self.env.update(WINEPREFIX=str(self.prefix), WINEARCH="win64", WINELOADER=str(self.wine), WINESERVER=str(self.server))
+        self.env["PATH"] = str(self.runtime / "bin") + os.pathsep + self.env.get("PATH", "/usr/bin:/bin")
+        self.env.setdefault("CX_ACTIVE_GRAPHICS_BACKEND", "wined3d")
+        self.env.setdefault("WINEMSYNC", "0")
+        self.env.setdefault("WINEDEBUG", "err+all,fixme-all,+steamclient,+steam")
+        self.appid = self.env.get("STEAM_COMPAT_APP_ID") or self.env.get("SteamAppId") or self.data.name
+        if not self.appid.isdigit(): raise LaunchError("Missing numeric Steam app ID", 64)
+        self.env.setdefault("STEAM_COMPAT_APP_ID", self.appid)
+        if self.kind in ("game", "installer"):
+            self.env.setdefault("SteamAppId", self.appid)
+            self.env.setdefault("SteamGameId", self.appid)
+        native = Path.home() / "Library/Application Support/Steam/Steam.AppBundle/Steam/Contents/MacOS"
+        supplied = self.env.get("STEAM_COMPAT_CLIENT_INSTALL_PATH", "")
+        self.client = Path(supplied) if supplied and (Path(supplied) / "steamclient.dylib").is_file() else native
+        self.env["STEAM_COMPAT_CLIENT_INSTALL_PATH"] = str(self.client)
+        self.prefix_steam = self.prefix / "drive_c/Program Files (x86)/Steam"
+        self.env["WINEDLLPATH"] = os.pathsep.join(map(str, (self.prefix_steam, self.runtime / "lib/wine/x86_64-windows", self.runtime / "lib/wine/x86_64-unix")))
+        # Proton disables the Wine Bluetooth driver to avoid winedevice crashes.
+        overrides = "steamclient=n;steamclient64=n;lsteamclient=b;Steam=n;winebth.sys=d"
+        inherited = self.env.get("WINEDLLOVERRIDES")
+        self.env["WINEDLLOVERRIDES"] = overrides + (";" + inherited if inherited else "")
+        self.maintenance = {k:v for k,v in self.env.items() if k not in STEAM_IDS}
+
+    def mark(self, message):
+        self.log.write(("INTEL_BRIDGE_" + message + "\n").encode())
+
+    def execute(self, args, env=None, cwd=None, timeout=None, stdout=None):
+        check_cancel()
+        p = subprocess.Popen([str(a) for a in args], env=self.env if env is None else env, cwd=cwd,
+                             stdin=None, stdout=stdout, stderr=self.log)
+        deadline = None if timeout is None else time.monotonic() + timeout
+        try:
+            while True:
+                check_cancel()
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise LaunchError("Child process timed out", 124)
+                try:
+                    rc = p.wait(timeout=0.25)
+                    check_cancel()
+                    return rc if rc >= 0 else 128 - rc
+                except subprocess.TimeoutExpired:
+                    pass
+        except BaseException:
+            if p.poll() is None:
+                p.terminate()
+                try: p.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    p.kill(); p.wait()
+            raise
+
+    def prepare(self):
+        # Only this lock guards prefix mutations. Progress readers never
+        # reinitialize or kill a running prefix.
+        with lock(self.data / ".steamplay-intel-prepare.lock"):
+            if self.prefix.is_symlink() or self.marker.is_symlink():
+                raise LaunchError("Unexpected prefix symlink")
+            if self.prefix.exists() and not self.marker.is_file():
+                raise LaunchError("Refusing unowned Wine prefix", 65)
+            if self.marker.exists() and self.marker.read_text().strip() != "steamplay-intel-v1":
+                raise LaunchError("Unrecognized prefix ownership marker", 65)
+            if not self.marker.exists(): atomic_text(self.marker, "steamplay-intel-v1\n")
+            if not self.wine.is_file() or not self.server.is_file(): raise LaunchError("Wine runtime missing", 66)
+            if not (self.client / "steamclient.dylib").is_file(): raise LaunchError("Native Steam client missing", 66)
+            wow = self.prefix / "drive_c/windows/syswow64"
+            pairs = [(self.bridge / f, self.prefix_steam / f) for f in BRIDGE_FILES]
+            pairs += [(self.runtime / "lib/wine/x86_64-windows/lsteamclient.dll", self.prefix_steam / "lsteamclient.dll"),
+                      (self.runtime / "lib/wine/x86_64-unix/lsteamclient.so", self.prefix_steam / "lsteamclient.so"),
+                      (self.runtime / "lib/wine/i386-windows/lsteamclient.dll", wow / "lsteamclient.dll"),
+                      (self.bridge / "legacycompat/Steam.dll", wow / "Steam.dll")]
+            signature = [VERSION]
+            for source in [self.wine, self.server] + [p[0] for p in pairs]:
+                if not source.is_file(): raise LaunchError("Missing runtime component: " + source.name, 66)
+                st = source.stat()
+                signature.append([str(source.relative_to(self.tool)), st.st_size, st.st_mtime_ns])
+            stamp = self.data / ".steamplay-intel-prepared.json"
+            expected = json.dumps(signature)
+            ready = all((self.prefix / name).is_file() for name in ("user.reg", "system.reg")) and wow.is_dir()
+            if ready and stamp.is_file() and not stamp.is_symlink() and stamp.read_text() == expected and all(dst.is_file() and not dst.is_symlink() for _,dst in pairs):
+                self.mark("PREFIX_REUSED")
+                return
+            if not ready:
+                self.mark("PREFIX_INITIALIZING")
+                rc = self.execute([self.wine, "wineboot", "--init"], self.maintenance, timeout=600, stdout=self.log)
+                if rc: raise LaunchError("Wine prefix initialization failed", rc)
+                if not wow.is_dir() or not all((self.prefix / n).is_file() for n in ("user.reg", "system.reg")):
+                    raise LaunchError("Wine prefix initialization incomplete")
+            for source, target in pairs: atomic_copy(source, target)
+            atomic_text(stamp, expected)
+            self.mark("PREFIX_STAGED")
+
+    def run(self):
+        self.data.mkdir(parents=True, exist_ok=True)
+        if self.data.is_symlink(): raise LaunchError("Unexpected compatibility data symlink")
+        # Do not truncate a log another evaluator or progress query is using.
+        logpath = self.data / "steamplay-intel-run.log"
+        with lock(self.data / ".steamplay-intel-log.lock", timeout=10):
+            if logpath.is_file() and logpath.stat().st_size > 8*1024*1024:
+                os.replace(logpath, self.data / "steamplay-intel-run.previous.log")
+            fd = os.open(logpath, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+            self.log = os.fdopen(fd, "ab", buffering=0)
+        with self.log:
+            self.mark("LAUNCH_BEGIN " + self.kind)
+            self.mark("APPID=" + self.appid)
+            # Games have exclusive use of their own prefix. Setup, progress
+            # and utility calls share it. The evaluator itself is serialized.
+            with lock(self.data / ".steamplay-intel-session.lock", exclusive=self.kind == "game"):
+                self.prepare()
+                if self.kind == "path":
+                    direction = "-w" if self.verb == "getcompatpath" else "-u"
+                    return self.execute([self.wine, "winepath", direction] + self.args, self.maintenance, timeout=60)
+                if self.kind == "progress":
+                    self.mark("INSTALL_PROGRESS")
+                    # No shim startup, no wineboot, no server wait or kill.
+                    # stdout is Steam's progress protocol: leave it intact.
+                    rc = self.execute([self.wine] + self.args, cwd=self.client, timeout=60)
+                    self.mark("PROGRESS_EXIT=" + str(rc))
+                    return rc
+                if self.kind == "installer":
+                    with lock(self.data / ".steamplay-intel-evaluator.lock"):
+                        self.mark("INSTALLER_BEGIN")
+                        rc = self.execute([self.wine, SHIM] + self.args, cwd=self.client)
+                        self.mark("INSTALLER_EXIT=" + str(rc))
+                        return rc
+                if self.kind == "utility":
+                    return self.execute([self.wine] + self.args)
+                try:
+                    if self.verb == "waitforexitandrun":
+                        self.mark("WAIT_FOR_PREFIX_IDLE")
+                        rc = self.execute([self.server, "-w"], self.maintenance, timeout=180, stdout=self.log)
+                        if rc: return rc
+                    self.mark("SHIM_LAUNCH")
+                    rc = self.execute([self.wine, SHIM] + self.args)
+                    self.mark("GAME_EXIT=" + str(rc))
+                    return rc
+                finally:
+                    # Only Steam Stop/cancellation of an exclusive game owns
+                    # the right to stop the server. Normal setup/game exits
+                    # must not kill sibling Wine processes or services.
+                    if CANCELLED:
+                        try: subprocess.run([str(self.server), "-k"], env=self.maintenance, stdout=self.log, stderr=self.log, timeout=15)
+                        except (OSError, subprocess.TimeoutExpired): pass
+                        self.mark("GAME_CANCEL_CLEANUP")
+
+def main():
+    verb, args = (sys.argv[1], sys.argv[2:]) if len(sys.argv)>1 else ("", [])
+    if verb == "getcompatpath" and not args:
+        data = os.environ.get("STEAM_COMPAT_DATA_PATH", "")
+        if data: print(data); return 0
+        return 64
+    if verb not in ("run", "waitforexitandrun", "runinprefix", "getcompatpath", "getnativepath") or not args:
+        print("Unsupported or incomplete compatibility verb", file=sys.stderr); return 64
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP): signal.signal(sig, cancel)
+    try: return Runner(verb, args).run()
+    except LaunchError as exc:
+        print("SteamPlay-Intel: " + str(exc), file=sys.stderr)
+        return exc.code
+    except (OSError, ValueError) as exc:
+        print("SteamPlay-Intel: " + str(exc), file=sys.stderr)
+        return 1
+
+if __name__ == "__main__": sys.exit(main())

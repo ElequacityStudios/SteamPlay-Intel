@@ -31,8 +31,9 @@ runner = tool / "run"
 if runner.is_file():
     data = runner.read_text(errors="replace")
     print("RUNNER_SHA256", hashlib.sha256(runner.read_bytes()).hexdigest())
-    print("RUNNER_PID_FIXED", 'printf \'%s\\n\' "$$" > "$lock/pid"' in data)
-    print("RUNNER_STEAMWORKS", "INTEL_BRIDGE_SHIM_LAUNCH" in data)
+    print("RUNNER_KERNEL_LOCKS", "fcntl.flock" in data)
+    print("RUNNER_INSTALLER_PROGRESS", 'self.kind == "progress"' in data)
+    print("RUNNER_STEAMWORKS", 'self.mark("SHIM_LAUNCH")' in data or "INTEL_BRIDGE_SHIM_LAUNCH" in data)
     print("RUNNER_INVOCATION_TRACE", "steamplay-intel-invocations.log" in data)
 log = prefix / "steamplay-intel-run.log"
 print("RUNNER_LOG_TIME", stamp(log))

@@ -180,6 +180,16 @@ def remove_legacy():
         write_legacy_record(records)
     # Keep the directory and Steam's generated evaluator scripts intact.
 
+def validate_runner(path):
+    import sys
+    compile(path.read_bytes(), str(path), "exec")
+    fixture = RES / "test-intel-runner.py"
+    if not fixture.is_file():
+        fixture = RES.parent / "tests/test-intel-runner.py"
+    if not fixture.is_file():
+        raise RuntimeError("Runner regression tests missing.")
+    subprocess.run([sys.executable, str(fixture), str(path)], check=True, timeout=360)
+
 def install():
     stopped()
     check_tool()
@@ -214,8 +224,8 @@ def install():
                     print("Verified", rel)
         stopped()
         records = preflight_legacy(stage)
-        # Validate the launch script before publishing any changes.
-        subprocess.run(["/bin/bash", "-n", str(RUNNER)], check=True)
+        # Run the lifecycle regression suite before publishing anything.
+        validate_runner(RUNNER)
         # Save old launcher, but keep the backup out of the scan directory.
         history = SUP / "runner-backups"
         history.mkdir(exist_ok=True)
