@@ -54,6 +54,12 @@ with open(os.environ["MOCK_EVENTS"],"a") as f:
             assert os.environ["CX_ACTIVE_GRAPHICS_BACKEND"] == "dxmt"
             assert pathlib.Path(os.environ["WINEDLLPATH_PREPEND"]).is_dir()
             assert not any(a.startswith("STEAMPLAY_INTEL_GRAPHICS=") for a in args)
+        elif "--expect-d9vk" in args:
+            assert os.environ["CX_LIBVULKAN"].endswith("metalvulkan.so")
+            assert "d3d9=n" in os.environ["WINEDLLOVERRIDES"]
+            assert (prefix/"drive_c/windows/syswow64/d3d9.dll").read_bytes()==b"legacy-d3d9"
+            assert (prefix/"drive_c/windows/system32/dxgi.dll").read_bytes()==b"wine-original"
+            assert "d9vk-test" in os.environ["DXVK_STATE_CACHE_PATH"]
         elif "--expect-dxvk" in args or "--expect-vkd3d" in args:
             assert os.environ["CX_ACTIVE_GRAPHICS_BACKEND"]=="wined3d"
             assert os.environ["CX_LIBVULKAN"].endswith("metalvulkan.so")
@@ -201,6 +207,15 @@ def check(runner):
             assert (data/"pfx/drive_c/windows/system32/d3d12.dll").read_bytes()==b"wine-original"
             assert not (data/"pfx/drive_c/windows/system32/metalvulkan.dll").exists()
             assert not (data/".steamplay-intel-renderer-active").exists()
+        for arch in ("x86_64-windows","i386-windows"):
+            p=runtime/"lib/renderers/d9vk-test"/arch/"d3d9.dll"
+            p.parent.mkdir(parents=True,exist_ok=True)
+            p.write_bytes(b"legacy-d3d9")
+        legacy=call("run",root/"game.exe","STEAMPLAY_INTEL_GRAPHICS=d9vk","--expect-d9vk")
+        assert legacy.returncode==0,legacy
+        assert (data/"pfx/drive_c/windows/syswow64/d3d9.dll").read_bytes()==b"wine-original"
+        assert not (data/".steamplay-intel-renderer-active").exists()
+        print("INTEL_D9VK_TEST_RESTORE_OK")
         failed=call("run",root/"game.exe","STEAMPLAY_INTEL_GRAPHICS=vkd3d","--expect-vkd3d","--game-fail")
         assert failed.returncode==19,failed
         assert (data/"pfx/drive_c/windows/system32/d3d12.dll").read_bytes()==b"wine-original"

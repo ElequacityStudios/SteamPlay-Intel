@@ -354,14 +354,16 @@ class Runner:
         if not all(p.is_file() for p in (module,manifest,mvk)):
             raise LaunchError("MetalVulkan is missing; install the graphics-enabled app update",66)
         pairs=[]
-        names=["d3d9","dxgi","d3d11","d3d10core"]
+        names=["d3d9"] if backend=="d9vk" else ["d3d9","dxgi","d3d11","d3d10core"]
+        if backend=="d9vk": overlay=self.runtime/"lib/renderers/d9vk-test"
         for arch,folder in (("x86_64-windows","system32"),("i386-windows","syswow64")):
             selected=list(names)
             if backend=="vkd3d" and folder=="system32":
                 selected+=["d3d12","d3d12core"]
             for name in selected:
                 pairs.append((overlay/arch/(name+".dll"),folder+"/"+name+".dll"))
-            pairs.append((self.runtime/"lib/wine"/arch/"metalvulkan.dll",folder+"/metalvulkan.dll"))
+            if backend!="d9vk":
+                pairs.append((self.runtime/"lib/wine"/arch/"metalvulkan.dll",folder+"/metalvulkan.dll"))
         for source,relative in pairs:
             if not source.is_file(): raise LaunchError("Graphics component missing: "+str(source),66)
             self.graphics_target(relative)
@@ -388,7 +390,7 @@ class Runner:
         finally:
             if stage.exists(): shutil.rmtree(stage)
         for src,relative in pairs: atomic_copy(src,self.graphics_target(relative))
-        overrides="d3d9,dxgi,d3d11,d3d10core=n;metalvulkan=b"
+        overrides="d3d9=n" if backend=="d9vk" else "d3d9,dxgi,d3d11,d3d10core=n;metalvulkan=b"
         if backend=="vkd3d": overrides+=";d3d12,d3d12core=n"
         self.env["WINEDLLOVERRIDES"] += ";"+overrides
         # WineCX's Vulkan entry point uses CX_LIBVULKAN only when wined3d
@@ -398,14 +400,18 @@ class Runner:
                         VK_ICD_FILENAMES=str(manifest), METALVULKAN_DEBUG="1",
                         METALSHARP_MSC="0", MVK_CONFIG_ENABLE_EXPERIMENTAL_RAY_TRACING="0")
         self.env.pop("VK_ADD_DRIVER_FILES",None)
-        cache=self.data/"graphics-cache"
-        cache.mkdir(exist_ok=True)
+        cache=self.data/("graphics-cache/d9vk-test" if backend=="d9vk" else "graphics-cache")
+        cache.mkdir(parents=True,exist_ok=True)
         if cache.is_symlink(): raise LaunchError("Unexpected graphics cache symlink")
         self.env.setdefault("DXVK_LOG_PATH",str(cache))
         self.env.setdefault("DXVK_LOG_LEVEL","info")
         self.env.setdefault("VKD3D_DEBUG","info")
         self.env["WINEDEBUG"] += ",+loaddll"
         self.env.setdefault("DXVK_SHADER_CACHE_PATH",str(cache))
+        if backend=="d9vk":
+            self.env.setdefault("DXVK_STATE_CACHE_PATH",str(cache))
+            self.env.setdefault("DXVK_ASYNC","1")
+            self.mark("D9VK_TEST=v1.10.3-20250511")
         self.env.setdefault("VKD3D_SHADER_CACHE_PATH",str(cache))
         self.mark("METALVULKAN=v14.1")
 
@@ -420,11 +426,11 @@ class Runner:
             else:
                 remaining.append(arg)
         self.args = remaining
-        if requested not in ("auto", "dxmt", "dxvk", "vkd3d", "wined3d"):
-            raise LaunchError("Invalid STEAMPLAY_INTEL_GRAPHICS (use auto, dxmt, dxvk, vkd3d or wined3d)", 64)
+        if requested not in ("auto", "dxmt", "dxvk", "vkd3d", "d9vk", "wined3d"):
+            raise LaunchError("Invalid STEAMPLAY_INTEL_GRAPHICS (use auto, dxmt, dxvk, vkd3d, d9vk or wined3d)", 64)
         # First experimental rollout: ULTRAKILL has a known D3D11 renderer.
         # All other apps keep the tested baseline unless explicitly opted in.
-        defaults={"1229490":"dxmt","220":"dxvk","1962700":"vkd3d"}
+        defaults={"1229490":"dxmt","220":"wined3d","1962700":"vkd3d"}
         backend=defaults.get(self.appid,"wined3d") if requested=="auto" else requested
         if backend == "dxmt":
             overlay = self.runtime / "lib/renderers/dxmt"
@@ -448,7 +454,7 @@ class Runner:
                     elif dst.is_symlink() or not dst.is_file():
                         raise LaunchError("Unexpected winemetal prefix file")
                 self.env["WINEDLLPATH_PREPEND"] = str(overlay)
-        if backend in ("dxvk","vkd3d"):
+        if backend in ("dxvk","vkd3d","d9vk"):
             self.stage_metalvulkan(backend)
         else:
             self.env["CX_ACTIVE_GRAPHICS_BACKEND"] = backend
