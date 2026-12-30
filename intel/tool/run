@@ -24,7 +24,7 @@ export WINEARCH=win64 WINELOADER="$WINE" WINESERVER="$SERVER"
 export PATH="$RUNTIME/bin:$PATH"
 export CX_ACTIVE_GRAPHICS_BACKEND="${CX_ACTIVE_GRAPHICS_BACKEND:-wined3d}"
 export WINEMSYNC="${WINEMSYNC:-0}"
-export WINEDEBUG="${WINEDEBUG:-err+all,fixme-all,+steamclient}"
+export WINEDEBUG="${WINEDEBUG:-err+all,fixme-all,+steamclient,+steam}"
 mkdir -p "$STEAM_COMPAT_DATA_PATH"
 marker="$STEAM_COMPAT_DATA_PATH/.steamplay-intel"
 if [ -e "$WINEPREFIX" ] && [ ! -f "$marker" ]; then
@@ -113,6 +113,13 @@ echo "INTEL_BRIDGE_PREFIX_STAGED"
 # launching the game. It is not the Windows Steam client.
 shim='C:\Program Files (x86)\Steam\steam.exe'
 echo "INTEL_BRIDGE_SHIM_LAUNCH"
+# A bounded description of the first launch argument, without recording
+# game command lines or possible authentication parameters.
+case "$1" in
+    /*) [ -f "$1" ] && echo "INTEL_BRIDGE_TARGET_UNIX_EXISTS" || echo "INTEL_BRIDGE_TARGET_UNIX_MISSING";;
+    [A-Za-z]:*) echo "INTEL_BRIDGE_TARGET_WINDOWS";;
+    *) echo "INTEL_BRIDGE_TARGET_OTHER";;
+esac
 status=0
 "$WINE" "$shim" "$@" &
 child=$!

@@ -216,22 +216,29 @@ def ui_repair_bytes():
     return patched
 
 def library_ui_bytes(raw):
-    """Keep warnings for native-only games; relax the obsolete Mac OS flag
-    for installed games with a Windows platform and an explicit tool name.
-    If the audited getter is absent, keep the known-good Compatibility tab."""
+    """Match NotProton's macOS OS-type getter override on the audited asset.
+    This is a UI policy, not proof that each game runs. Keep other platform
+    flags and game-launch checks unchanged."""
     anchor = b"get is_invalid_os_type(){return this.most_available_per_client_data.is_invalid_os_type}"
-    replacement = (
-        b"get is_invalid_os_type(){return this.most_available_per_client_data.is_invalid_os_type"
-        b"&&!(this.local_per_client_data?.installed&&"
-        b"(this.strCompatToolName==='steamplay-intel-proton'||"
-        b"this.local_per_client_data?.strCompatToolName==='steamplay-intel-proton'||"
-        b"(this.vecPlatforms||[]).some(p=>p==='windows'||p==='win32'||p==='win64')))}"
-    )
+    replacement = b"get is_invalid_os_type(){return false}"
     if raw.count(anchor) != 1:
-        print("INTEL_LIBRARY_UI_GETTER_NOT_FOUND")
-        return raw
+        raise RuntimeError("Unexpected library UI getter count.")
+    patched = raw.replace(anchor, replacement, 1)
+    # Preserve the old macOS reminder on uninstalled games when the unique
+    # minified render expression is recognizable.
+    pattern = rb"\b([A-Za-z_$][\w$]*)\.is_invalid_os_type&&\(0,([A-Za-z_$][\w$]*)\.jsx\)\(([A-Za-z_$][\w$]*),\{\}\)"
+    import re
+    matches = list(re.finditer(pattern, patched))
+    if len(matches) == 1:
+        m = matches[0]
+        obj = m.group(1)
+        prefix = b"!" + obj + b".local_per_client_data?.installed&&" + obj + b".most_available_per_client_data?.is_invalid_os_type"
+        patched = patched[:m.start()] + prefix + m.group(0)[len(obj+b".is_invalid_os_type"):] + patched[m.end():]
+        print("INTEL_LIBRARY_UI_REMINDER_PRESERVED")
+    else:
+        print("INTEL_LIBRARY_UI_REMINDER_PATTERN_COUNT",len(matches))
     print("INTEL_LIBRARY_UI_PATCH_STAGED")
-    return raw.replace(anchor, replacement, 1)
+    return patched
 
 def staged_config(path):
     # Match NotProton UpdateBlock.swift: both outer and inner configuration.
@@ -403,7 +410,7 @@ def install(pin=False, runtime_ui=False):
                 atomic_copy(client, STATE / "steam_osx.signed")
                 (STATE / "client-handoff.txt").write_text(active_record["original"] + "\n" + active_record["patched"] + "\n")
                 (STATE / "backend-mode").write_text("backend\n")
-                (STATE / "ui-policy-version").write_text("2\n")
+                (STATE / "ui-policy-version").write_text("3\n")
                 ui_record = next(item for item in info if item["path"] == str(UI))
                 atomic_copy(BACKUP / ui_record["backup"], STATE / "steamui.original")
                 atomic_copy(staged_ui, STATE / "steamui.patched")

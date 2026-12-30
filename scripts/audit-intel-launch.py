@@ -83,3 +83,17 @@ for p in sorted(assets.rglob("*.js")):
     raw=p.read_bytes()
     if b"is_invalid_os_type" in raw or b"#GameList_Entry_Invalid_OSType2" in raw:
         print("UI_ASSET",p.name,"getter",raw.count(anchor),"references",raw.count(b"is_invalid_os_type"),"warning",raw.count(b"#GameList_Entry_Invalid_OSType2"))
+
+# Retain the actual diagnostic reason (the earlier audit only printed a
+# small set of categories and missed other errors).
+print("RUNNER_ERROR_DETAILS_BEGIN")
+raw=read_tail(log,256*1024)
+lines=raw.splitlines()
+matches=[line for line in lines if re.search(r"\berr:|wine:|error|failed|cannot|could not|invalid|dyld|assert|exception|not found|SteamClient",line,re.I)]
+# Keep the latest useful lines; don't emit an environment dump or log
+# lines containing account/session credentials. Replace local home path.
+for line in (matches[-45:] if matches else lines[-25:]):
+    if re.search(r"token|password|authorization|cookie|sessionid|accountid|steamid|ticket",line,re.I): continue
+    line=line.replace(str(home),"~")
+    print(line[:700])
+print("RUNNER_ERROR_DETAILS_END")

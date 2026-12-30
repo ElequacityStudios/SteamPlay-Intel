@@ -83,7 +83,7 @@ def install_or_repair(repair):
     # Fetch and verify the bridge before changing the native installation.
     bridge.install()
     policy = native.STATE / "ui-policy-version"
-    if repair or not native.MANIFEST.is_file() or not policy.is_file() or policy.read_text().strip() != "2":
+    if repair or not native.MANIFEST.is_file() or not policy.is_file() or policy.read_text().strip() != "3":
         native.repair(runtime_ui=True)
     else:
         native.update_backend()
