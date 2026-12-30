@@ -31,12 +31,17 @@ if [ -e "$WINEPREFIX" ] && [ ! -f "$marker" ]; then
     echo "Refusing to modify existing unmarked prefix: $WINEPREFIX" >&2; exit 65
 fi
 if [ ! -f "$marker" ]; then printf '%s\n' steamplay-intel-v1 > "$marker"; fi
+# Record every invocation before acquiring a lock. This distinguishes a
+# native Steam rejection from an error inside our runner.
+printf '%s verb=%s pid=%s\n' "$(date +%s)" "$verb" "$$" >> "$STEAM_COMPAT_DATA_PATH/steamplay-intel-invocations.log"
 # Prevent concurrent launches of the same owned prefix. A stale lock from a
 # dead runner is recoverable; never kill a live owner just to launch again.
 lock="$STEAM_COMPAT_DATA_PATH/.steamplay-intel-launch"
 if ! mkdir "$lock" 2>/dev/null; then
     owner="$(cat "$lock/pid" 2>/dev/null || true)"
     case "$owner" in
+        '$') # v0.1.8 wrote a literal dollar sign; repair it only when Steam is stopped.
+            echo "Invalid lock left by v0.1.8; use Repair." >&2; exit 75;;
         ''|*[!0-9]*) echo "Existing launch lock has no verified owner; use Repair." >&2; exit 75;;
         *) if kill -0 "$owner" 2>/dev/null; then
                echo "Compatibility runner already active (pid $owner)." >&2; exit 75
@@ -46,7 +51,7 @@ if ! mkdir "$lock" 2>/dev/null; then
     rmdir "$lock"
     mkdir "$lock"
 fi
-printf '%s\n' "$" > "$lock/pid"
+printf '%s\n' "$$" > "$lock/pid"
 child=""
 cleanup() {
     status=$?
