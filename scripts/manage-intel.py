@@ -16,6 +16,7 @@ def module(name, filename):
     return mod
 native = module("native", "install-intel-native.py")
 bridge = module("bridge", "install-intel-bridge.py")
+payload = module("payload", "runtime-payload.py")
 tool = bridge.TOOL
 archive = native.SUP / "removed-runner"
 marker = ".steamplay-intel-registration-trial"
@@ -77,17 +78,23 @@ def restore_runner():
 def install_or_repair(repair):
     native.stopped()
     native.verify_current_profile()
-    restore_runner()
-    if repair:
-        cleanup_owned_prefixes()
-    # Fetch and verify the bridge before changing the native installation.
-    bridge.install()
-    policy = native.STATE / "ui-policy-version"
-    if repair or not native.MANIFEST.is_file() or not policy.is_file() or policy.read_text().strip() != "3":
-        native.repair(runtime_ui=True)
-    else:
-        native.update_backend()
-    native.set_backend_mode(True)
+    # Stop old prefix servers before replacing a runtime, not afterwards.
+    if repair or (RES / "runtime-payload").is_dir():
+        if tool.exists():
+            cleanup_owned_prefixes()
+    with payload.install(RES) as bundled:
+        if not bundled:
+            restore_runner()
+        else:
+            bridge.check_tool()
+        # Fetch verified Valve files and the launcher before changing Steam.
+        bridge.install()
+        policy = native.STATE / "ui-policy-version"
+        if repair or not native.MANIFEST.is_file() or not policy.is_file() or policy.read_text().strip() != "3":
+            native.repair(runtime_ui=True)
+        else:
+            native.update_backend()
+        native.set_backend_mode(True)
     print("INTEL_MANAGED_INSTALL_OK")
 
 def remove():

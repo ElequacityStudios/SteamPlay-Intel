@@ -7,6 +7,7 @@ Actions, full Wine build, native Steam changes or game-prefix deletion.
 """
 import hashlib
 import importlib.util
+import json
 import os
 from pathlib import Path
 import shutil
@@ -222,6 +223,11 @@ def main():
         atomic_copy(backup,LIVE)
         print("Restored previous ntdll; existing prefixes unchanged.",file=sys.stderr)
         raise
+    # A packaging build may only use the exact DLL that passed the probe.
+    record = SUP / "steamclient32-verified.json"
+    temp = record.with_suffix(".tmp")
+    temp.write_text(json.dumps({"sha256":digest(LIVE),"probe":"INTEL_STEAMCLIENT32_REDIRECT_OK"},indent=2)+"\n")
+    os.replace(temp,record)
     print("INTEL_STEAMCLIENT32_HOTFIX_INSTALLED",digest(LIVE))
     print("Native Steam and existing game prefixes were not modified.")
 if __name__=="__main__":
