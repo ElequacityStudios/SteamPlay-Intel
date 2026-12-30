@@ -215,6 +215,24 @@ def ui_repair_bytes():
         raise RuntimeError("Recreated UI differs from the previously tested patch.")
     return patched
 
+def library_ui_bytes(raw):
+    """Keep warnings for native-only games; relax the obsolete Mac OS flag
+    for installed games with a Windows platform and an explicit tool name.
+    If the audited getter is absent, keep the known-good Compatibility tab."""
+    anchor = b"get is_invalid_os_type(){return this.most_available_per_client_data.is_invalid_os_type}"
+    replacement = (
+        b"get is_invalid_os_type(){return this.most_available_per_client_data.is_invalid_os_type"
+        b"&&!(this.local_per_client_data?.installed&&"
+        b"(this.strCompatToolName==='steamplay-intel-proton'||"
+        b"this.local_per_client_data?.strCompatToolName==='steamplay-intel-proton'||"
+        b"(this.vecPlatforms||[]).some(p=>p==='windows'||p==='win32'||p==='win64')))}"
+    )
+    if raw.count(anchor) != 1:
+        print("INTEL_LIBRARY_UI_GETTER_NOT_FOUND")
+        return raw
+    print("INTEL_LIBRARY_UI_PATCH_STAGED")
+    return raw.replace(anchor, replacement, 1)
+
 def staged_config(path):
     # Match NotProton UpdateBlock.swift: both outer and inner configuration.
     # Preserve unrelated settings; remove the previous experimental InhibitAll.
@@ -230,11 +248,11 @@ def staged_config(path):
 def repair(runtime_ui=False):
     stopped()
     verify_current_profile()
-    ui_repair_bytes()
     if MANIFEST.is_file():
         restore(archive_changed=True)
     elif STATE.exists():
         raise RuntimeError("Incomplete native-install state; backups preserved.")
+    ui_repair_bytes()
     install(pin=True, runtime_ui=runtime_ui)
 
 def install(pin=False, runtime_ui=False):
@@ -331,7 +349,7 @@ def install(pin=False, runtime_ui=False):
                 if ui_bytes is None or hashlib.sha256(ui_bytes).hexdigest() != item["patched_sha"]:
                     raise RuntimeError("UI patch verification failed.")
                 staged_ui = tmp / UI.name
-                staged_ui.write_bytes(ui_bytes)
+                staged_ui.write_bytes(library_ui_bytes(ui_bytes))
                 os.chmod(staged_ui, stat.S_IMODE(UI.stat().st_mode))
                 changes.append((UI, staged_ui))
             elif ui_bytes is not None:
@@ -384,7 +402,8 @@ def install(pin=False, runtime_ui=False):
                 atomic_copy(BACKUP / active_record["backup"], STATE / "steam_osx.original")
                 atomic_copy(client, STATE / "steam_osx.signed")
                 (STATE / "client-handoff.txt").write_text(active_record["original"] + "\n" + active_record["patched"] + "\n")
-                (STATE / "backend-mode").write_text("ui-only\n")
+                (STATE / "backend-mode").write_text("backend\n")
+                (STATE / "ui-policy-version").write_text("2\n")
                 ui_record = next(item for item in info if item["path"] == str(UI))
                 atomic_copy(BACKUP / ui_record["backup"], STATE / "steamui.original")
                 atomic_copy(staged_ui, STATE / "steamui.patched")

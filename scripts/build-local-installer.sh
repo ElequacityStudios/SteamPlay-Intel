@@ -64,7 +64,7 @@ echo "Building native SwiftUI installer..."
 app="$work/SteamPlay-Intel.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp app/Info.plist "$app/Contents/Info.plist"
-for script in install-intel-native.py diagnose-intel-native.py inspect-intel-live-trial.py install-intel-bridge.py; do
+for script in install-intel-native.py diagnose-intel-native.py inspect-intel-live-trial.py install-intel-bridge.py manage-intel.py; do
     python3 -m py_compile "scripts/$script"
     cp "scripts/$script" "$app/Contents/Resources/"
 done

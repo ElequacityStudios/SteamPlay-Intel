@@ -64,10 +64,10 @@ final class InstallerModel: ObservableObject {
         busy = true
         hasError = false
         lastOperation = operation
-        message = operation == "status" ? "Checking Steam…" : operation == "restore" ? "Restoring original Steam files…" : "Installing experimental Intel integration…"
+        message = operation == "status" ? "Checking Steam…" : operation == "remove" ? "Removing integration…" : operation == "repair" ? "Repairing integration and game runner…" : "Installing or updating SteamPlay-Intel…"
         Task {
             let result = await Task.detached(priority: .userInitiated) {
-                operation == "status" ? LocalInstaller.status() : operation == "update-bridge" ? LocalInstaller.invoke("install-intel-bridge.py") : LocalInstaller.invoke("install-intel-native.py", [operation])
+                operation == "status" ? LocalInstaller.status() : LocalInstaller.invoke("manage-intel.py", [operation])
             }.value
             let status = operation == "status" ? result : await Task.detached(priority: .userInitiated) {
                 LocalInstaller.status()
@@ -86,21 +86,21 @@ final class InstallerModel: ObservableObject {
             hasError = result.code != 0
             if hasError {
                 message = "Operation failed. See local diagnostics."
-            } else if operation == "update-bridge" {
-                message = "Steamworks bridge installed. Launch your game normally."
-            } else if operation == "restore" {
-                message = "Original Steam files restored."
+            } else if operation == "remove" {
+                message = "Integration removed. Game files and saves retained."
+            } else if operation == "install-update" || operation == "repair" {
+                message = "Installation complete. Open Steam normally."
             } else if installed && !backendMatches {
-                message = "A different backend is installed. Update backend before testing."
+                message = "Update available."
             } else if ready {
-                message = "Tool-list service responded. Game launching remains experimental."
+                message = "Connected to Steam."
             } else if installed {
                 if !steamRunning {
-                    message = backendEnabled ? "Native hooks configured for next launch." : "UI-only mode configured for next launch."
+                    message = backendEnabled ? "Installed — ready for Steam." : "Integration needs updating."
                 } else if live.contains("INTEL_LIVE_SESSION_UI_APPLIED") {
                     message = "Compatibility UI patch applied — tool service not verified."
                 } else {
-                    message = backendEnabled ? "Installed — experimental backend not verified." : "Installed — UI-only diagnostic mode."
+                    message = "Installed — awaiting Steam connection."
                 }
             } else {
                 message = "Not installed."
@@ -128,116 +128,82 @@ final class InstallerModel: ObservableObject {
 
 struct ContentView: View {
     @StateObject private var model = InstallerModel()
-    @State private var installConfirm = false
-    @State private var restoreConfirm = false
     @State private var showDetails = false
-    @State private var backendConfirm = false
+    @State private var confirmation: String? = nil
     private let appVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "unknown"
     private let appRevision = Bundle.main.object(forInfoDictionaryKey: "SteamPlayIntelBuildRevision") as? String ?? "unidentified"
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            HStack(alignment: .center, spacing: 14) {
-                Image(systemName: "gamecontroller.fill")
-                    .font(.system(size: 38, weight: .medium))
-                    .foregroundStyle(.secondary)
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("SteamPlay-Intel").font(.system(size: 27, weight: .semibold))
-                    Text("Native Steam compatibility • Intel macOS").foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: 16) {
+            HStack(spacing: 13) {
+                Image(systemName: "gamecontroller.fill").font(.system(size: 36)).foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("SteamPlay-Intel").font(.title.weight(.semibold))
                     Text("Version \(appVersion) • \(appRevision.prefix(8))").font(.caption.monospaced()).foregroundStyle(.secondary)
                 }
                 Spacer()
-                Text("Experimental").font(.caption.weight(.medium)).foregroundStyle(.secondary)
             }
             Divider()
-            HStack(alignment: .top, spacing: 12) {
-                Image(systemName: model.hasError ? "exclamationmark.triangle.fill" : model.ready ? "checkmark.circle.fill" : "info.circle")
-                    .font(.title2)
-                    .foregroundStyle(model.hasError ? Color.orange : model.ready ? Color.green : Color.secondary)
-                VStack(alignment: .leading, spacing: 5) {
+            HStack(alignment: .top, spacing: 10) {
+                if model.busy {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Image(systemName: model.hasError ? "exclamationmark.triangle.fill" : model.installed ? "checkmark.circle.fill" : "info.circle")
+                        .foregroundStyle(model.hasError ? Color.orange : model.installed ? Color.green : Color.secondary)
+                }
+                VStack(alignment: .leading, spacing: 4) {
                     Text(model.message).font(.headline)
-                    Text(model.steamPresent ? "Steam detected at /Applications/Steam.app" : "Steam.app is not installed.")
+                    Text(model.steamRunning ? "Quit Steam and any running games before making changes." : "Launch games directly from Steam.")
                         .font(.caption).foregroundStyle(.secondary)
-                    if model.busy { ProgressView().controlSize(.small) }
                 }
                 Spacer()
             }
-            Text("Install or repair the native client, then open Steam as usual. This build does not yet support verified game launching. No GitHub Actions are used by this app.")
-                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             HStack {
-                Button(model.installed ? "Repair integration" : "Install integration") { installConfirm = true }
+                Button("Install / Update") { confirmation = "install-update" }
                     .buttonStyle(.borderedProminent)
-                    .disabled(model.busy || !model.steamPresent)
-                if model.installed {
-                    Button("Update backend") { model.perform("update-backend") }
-                        .disabled(model.busy || model.steamRunning || model.backendMatches)
-                }
-                Button("Restore Steam…") { restoreConfirm = true }
-                    .disabled(model.busy || !model.installed)
+                    .disabled(model.busy || model.steamRunning || !model.steamPresent)
+                Button("Repair") { confirmation = "repair" }
+                    .disabled(model.busy || model.steamRunning || !model.steamPresent)
                 Spacer()
-                Button("Refresh") { model.refresh() }.disabled(model.busy)
+                Button("Remove", role: .destructive) { confirmation = "remove" }
+                    .disabled(model.busy || model.steamRunning || !model.installed)
             }
-            HStack {
-                Button("Open Steam") { model.openSteam() }.disabled(model.busy || !model.steamPresent)
-                Button("Quit Steam") { model.quitSteam() }.disabled(model.busy)
-                Spacer()
-                Button("Support folder") { model.openSupportFolder() }
-            }
-            HStack {
-                Text(model.backendEnabled ? "Experimental native hooks enabled" : "UI-only diagnostic mode")
-                    .font(.caption).foregroundStyle(.secondary)
-                Spacer()
-                Button(model.backendEnabled ? "Disable native hooks" : "Test native hooks…") {
-                    if model.backendEnabled { model.perform("ui-only") }
-                    else { backendConfirm = true }
-                }.disabled(model.busy || !model.installed || model.steamRunning || !model.backendMatches)
-            }
-            HStack {
-                Text("Wine game runner").font(.caption).foregroundStyle(.secondary)
-                Spacer()
-                Button("Install / Update Steamworks bridge") { model.perform("update-bridge") }
-                    .disabled(model.busy || !model.installed || model.steamRunning)
-            }
-            DisclosureGroup("Local diagnostics", isExpanded: $showDetails) {
-                VStack(alignment: .trailing, spacing: 8) {
-                    ScrollView {
-                        Text(model.diagnostics.isEmpty ? "No diagnostics yet." : model.diagnostics)
-                            .font(.system(.caption, design: .monospaced))
-                            .textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    .frame(minHeight: 140, maxHeight: 280)
-                    .padding(9)
+            DisclosureGroup("Diagnostics", isExpanded: $showDetails) {
+                ScrollView {
+                    Text(model.diagnostics.isEmpty ? "No diagnostics yet." : model.diagnostics)
+                        .font(.system(.caption, design: .monospaced))
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }.frame(minHeight: 140, maxHeight: 260)
+                    .padding(8)
                     .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
-                    Button("Copy diagnostics") {
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(model.diagnostics, forType: .string)
-                    }.disabled(model.diagnostics.isEmpty)
-                }.padding(.top, 8)
+                Text("Select and copy the diagnostic text if needed.").font(.caption).foregroundStyle(.secondary)
             }
-            Spacer(minLength: 0)
-            Text("Steam client updates are temporarily inhibited by the experimental install. Restore Steam to return to the original configuration.")
-                .font(.caption).foregroundStyle(.secondary)
+            Text("Steam client updates are pinned while installed. Remove restores the original client configuration. Games and saves are retained.")
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }
-        .padding(25)
-        .frame(minWidth: 620, minHeight: 420)
+        .padding(24)
+        .frame(minWidth: 480, idealWidth: 500)
         .task { model.refresh() }
-        .confirmationDialog("Install experimental native integration?", isPresented: $installConfirm, titleVisibility: .visible) {
-            Button("Install / Repair") { model.perform("repair-upstream") }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("Quit Steam first. Installation starts in UI-only diagnostic mode, with native hooks disabled. The installer backs up Steam files and temporarily inhibits client updates.")
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            if !model.busy { model.refresh() }
         }
-        .confirmationDialog("Enable experimental native hooks?", isPresented: $backendConfirm, titleVisibility: .visible) {
-            Button("Enable for next Steam launch") { model.perform("enable-backend") }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("This activates the unverified native backend, which may crash or hang Steam. Quit Steam first; you can return to UI-only mode after closing it.")
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didTerminateApplicationNotification)) { _ in
+            if !model.busy { model.refresh() }
         }
-        .confirmationDialog("Restore original Steam files?", isPresented: $restoreConfirm, titleVisibility: .visible) {
-            Button("Restore", role: .destructive) { model.perform("restore") }
-            Button("Cancel", role: .cancel) {}
-        } message: { Text("Quit Steam first. Game installations and Wine prefixes will be retained.") }
+        .confirmationDialog(confirmation == "remove" ? "Remove SteamPlay-Intel?" : confirmation == "repair" ? "Repair SteamPlay-Intel?" : "Install or update SteamPlay-Intel?",
+                            isPresented: Binding(get: { confirmation != nil }, set: { if !$0 { confirmation = nil } }),
+                            titleVisibility: .visible) {
+            Button(confirmation == "remove" ? "Remove" : "Continue", role: confirmation == "remove" ? .destructive : nil) {
+                if let operation = confirmation { model.perform(operation) }
+                confirmation = nil
+            }
+            Button("Cancel", role: .cancel) { confirmation = nil }
+        } message: {
+            Text(confirmation == "repair" ? "Quit Steam and all games first. Repair will stop leftover Wine processes in SteamPlay-Intel-owned prefixes and restore the managed integration." :
+                 confirmation == "remove" ? "Restore Steam and remove the compatibility tool from its scan directory. Games, saves, and the reusable runtime will be preserved." :
+                 "Install the native integration and Steamworks bridge together. No Wine rebuild.")
+        }
     }
 }
 
@@ -245,7 +211,6 @@ struct ContentView: View {
 struct SteamPlayIntelApp: App {
     var body: some Scene {
         WindowGroup { ContentView() }
-            .windowResizability(.contentMinSize)
-            .defaultSize(width: 650, height: 465)
+            .windowResizability(.contentSize)
     }
 }

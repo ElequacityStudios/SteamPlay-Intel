@@ -31,6 +31,40 @@ if [ -e "$WINEPREFIX" ] && [ ! -f "$marker" ]; then
     echo "Refusing to modify existing unmarked prefix: $WINEPREFIX" >&2; exit 65
 fi
 if [ ! -f "$marker" ]; then printf '%s\n' steamplay-intel-v1 > "$marker"; fi
+# Prevent concurrent launches of the same owned prefix. A stale lock from a
+# dead runner is recoverable; never kill a live owner just to launch again.
+lock="$STEAM_COMPAT_DATA_PATH/.steamplay-intel-launch"
+if ! mkdir "$lock" 2>/dev/null; then
+    owner="$(cat "$lock/pid" 2>/dev/null || true)"
+    case "$owner" in
+        ''|*[!0-9]*) echo "Existing launch lock has no verified owner; use Repair." >&2; exit 75;;
+        *) if kill -0 "$owner" 2>/dev/null; then
+               echo "Compatibility runner already active (pid $owner)." >&2; exit 75
+           fi;;
+    esac
+    rm -f "$lock/pid"
+    rmdir "$lock"
+    mkdir "$lock"
+fi
+printf '%s\n' "$" > "$lock/pid"
+child=""
+cleanup() {
+    status=$?
+    trap - EXIT INT TERM HUP
+    if [ -n "$child" ] && kill -0 "$child" 2>/dev/null; then
+        kill -TERM "$child" 2>/dev/null || true
+    fi
+    # Only the Wine server belonging to the explicitly owned prefix.
+    env -u SteamAppId -u SteamGameId -u STEAM_COMPAT_APP_ID "$SERVER" -k || true
+    rm -f "$lock/pid"
+    rmdir "$lock" 2>/dev/null || true
+    echo "INTEL_BRIDGE_CLEANUP_COMPLETE"
+    exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
+trap 'exit 129' HUP
 log="$STEAM_COMPAT_DATA_PATH/steamplay-intel-run.log"
 : > "$log"
 exec >> "$log" 2>&1
@@ -48,9 +82,14 @@ test -f "$STEAM_COMPAT_CLIENT_INSTALL_PATH/steamclient.dylib"
 for f in steam.exe steamclient.dll steamclient64.dll tier0_s64.dll vstdlib_s64.dll legacycompat/Steam.dll; do
     test -s "$BRIDGE/$f" || { echo "INTEL_BRIDGE_MISSING $f"; exit 66; }
 done
-if [ "$verb" = waitforexitandrun ] && [ -d "$WINEPREFIX" ]; then "$SERVER" -w; fi
-# Use Wine's real prefix initialization, retaining existing saves.
-"$WINE" wineboot --init
+# A previous crashed game may have left services alive. Do not indefinitely
+# wait for them before launch. The owned runner lock excludes other launches.
+if [ -d "$WINEPREFIX" ]; then
+    env -u SteamAppId -u SteamGameId -u STEAM_COMPAT_APP_ID "$SERVER" -k || true
+fi
+# Do not identify Wine's prefix maintenance processes as the Steam game.
+env -u SteamAppId -u SteamGameId -u SteamOverlayGameId -u STEAM_COMPAT_APP_ID \
+    "$WINE" wineboot --init
 prefix_steam="$WINEPREFIX/drive_c/Program Files (x86)/Steam"
 wow="$WINEPREFIX/drive_c/windows/syswow64"
 mkdir -p "$prefix_steam"
@@ -70,8 +109,9 @@ echo "INTEL_BRIDGE_PREFIX_STAGED"
 shim='C:\Program Files (x86)\Steam\steam.exe'
 echo "INTEL_BRIDGE_SHIM_LAUNCH"
 status=0
-"$WINE" "$shim" "$@" || status=$?
+"$WINE" "$shim" "$@" &
+child=$!
+wait "$child" || status=$?
+child=""
 echo "INTEL_BRIDGE_GAME_EXIT=$status"
-# Shut down only this owned game prefix, not any other Wine session.
-"$SERVER" -k || true
 exit "$status"
