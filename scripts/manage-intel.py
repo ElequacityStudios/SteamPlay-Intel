@@ -17,6 +17,7 @@ def module(name, filename):
 native = module("native", "install-intel-native.py")
 bridge = module("bridge", "install-intel-bridge.py")
 payload = module("payload", "runtime-payload.py")
+prefixes = module("prefixes", "prefix-manager.py")
 tool = bridge.TOOL
 archive = native.SUP / "removed-runner"
 marker = ".steamplay-intel-registration-trial"
@@ -25,17 +26,20 @@ def cleanup_owned_prefixes():
     """Only stopped Steam and marked, numeric game prefixes. No save deletion."""
     native.stopped()
     server = tool / "runtime/bin/wineserver"
-    root = native.STEAM / "steamapps/compatdata"
-    if not server.is_file() or not root.is_dir():
+    if not server.is_file():
         return
-    for entry in root.iterdir():
-        if not entry.name.isdigit() or entry.is_symlink() or not entry.is_dir():
-            continue
-        if not (entry / ".steamplay-intel").is_file():
-            continue
-        prefix = entry / "pfx"
-        if prefix.is_symlink() or not prefix.is_dir():
-            continue
+    for owned in prefixes.entries():
+        entry=Path(owned["id"])
+        prefix=Path(owned["path"])
+        # Refuse to interfere with an active game or maintenance session.
+        import fcntl
+        fd=os.open(entry/".steamplay-intel-session.lock",os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW,0o600)
+        try:
+            fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError("Close the active prefix session: "+owned["name"])
+        finally:
+            os.close(fd)
         env = dict(os.environ)
         for key in ("SteamAppId", "SteamGameId", "STEAM_COMPAT_APP_ID", "DYLD_INSERT_LIBRARIES"):
             env.pop(key, None)
@@ -102,8 +106,13 @@ def remove():
     if tool.exists():
         bridge.check_tool()
         cleanup_owned_prefixes()
-        if archive.exists() or archive.is_symlink():
-            raise RuntimeError("A runner archive already exists; refusing to overwrite it.")
+        if archive.is_symlink():
+            raise RuntimeError("Unexpected runner archive symlink.")
+        if archive.exists():
+            history=native.SUP/"runtime-backups"
+            history.mkdir(exist_ok=True)
+            old=Path(tempfile.mkdtemp(prefix="removed-",dir=history))/"tool"
+            os.replace(archive,old)
     native.restore()
     bridge.remove_legacy()
     if tool.exists():

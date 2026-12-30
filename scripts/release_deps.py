@@ -33,7 +33,7 @@ def python_into(destination):
         root=temp/"python"
         if not (root/"bin/python3").is_file(): raise RuntimeError("Python payload missing")
         shutil.copytree(root,destination,symlinks=True)
-    subprocess.run([str(destination/"bin/python3"),"-I","-c","import platform,ssl,sqlite3,fcntl; assert platform.machine() == 'x86_64'"],check=True)
+    subprocess.run([str(destination/"bin/python3"),"-I","-B","-c","import platform,ssl,sqlite3,fcntl; assert platform.machine() == 'x86_64'"],check=True)
 def winetricks_into(resources):
     folder=resources/"winetricks"
     folder.mkdir()

@@ -51,6 +51,7 @@ enum LocalInstaller {
 @MainActor
 final class InstallerModel: ObservableObject {
     @Published var busy = false
+    @Published var prefixBusy = false
     @Published var message = "Checking local Steam installation…"
     @Published var diagnostics = ""
     @Published var lastOperation = ""
@@ -65,7 +66,7 @@ final class InstallerModel: ObservableObject {
     func refresh() { perform("status") }
 
     func perform(_ operation: String) {
-        guard !busy else { return }
+        guard !busy && !prefixBusy else { return }
         busy = true
         hasError = false
         lastOperation = operation
@@ -134,11 +135,12 @@ final class InstallerModel: ObservableObject {
 struct ContentView: View {
     @StateObject private var model = InstallerModel()
     @State private var showDetails = false
-    @State private var confirmation: String? = nil
+    @State private var confirmation = "install-update"
+    @State private var showConfirmation = false
     private let appVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "unknown"
     private let appRevision = Bundle.main.object(forInfoDictionaryKey: "SteamPlayIntelBuildRevision") as? String ?? "unidentified"
 
-    var body: some View {
+    private var installationView: some View {
         VStack(alignment: .leading, spacing: 16) {
             HStack(spacing: 13) {
                 Image(systemName: "gamecontroller.fill").font(.system(size: 36)).foregroundStyle(.secondary)
@@ -164,14 +166,14 @@ struct ContentView: View {
                 Spacer()
             }
             HStack {
-                Button("Install / Update") { confirmation = "install-update" }
+                Button("Install / Update") { confirmation = "install-update"; showConfirmation = true }
                     .buttonStyle(.borderedProminent)
-                    .disabled(model.busy || model.steamRunning || !model.steamPresent)
-                Button("Repair") { confirmation = "repair" }
-                    .disabled(model.busy || model.steamRunning || !model.steamPresent)
+                    .disabled(model.busy || model.prefixBusy || model.steamRunning || !model.steamPresent)
+                Button("Repair") { confirmation = "repair"; showConfirmation = true }
+                    .disabled(model.busy || model.prefixBusy || model.steamRunning || !model.steamPresent)
                 Spacer()
-                Button("Remove", role: .destructive) { confirmation = "remove" }
-                    .disabled(model.busy || model.steamRunning || !model.installed)
+                Button("Remove", role: .destructive) { confirmation = "remove"; showConfirmation = true }
+                    .disabled(model.busy || model.prefixBusy || model.steamRunning || !model.installed)
             }
             DisclosureGroup("Diagnostics", isExpanded: $showDetails) {
                 ScrollView {
@@ -188,7 +190,16 @@ struct ContentView: View {
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }
         .padding(24)
-        .frame(minWidth: 480, idealWidth: 500)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+
+    var body: some View {
+        TabView {
+            installationView.tabItem { Label("Installation", systemImage: "gamecontroller") }
+            PrefixesView(model: model).tabItem { Label("Prefixes", systemImage: "folder") }
+        }
+        .padding(12)
+        .frame(minWidth: 620, minHeight: 420)
         .task { model.refresh() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             if !model.busy { model.refresh() }
@@ -197,18 +208,125 @@ struct ContentView: View {
             if !model.busy { model.refresh() }
         }
         .confirmationDialog(confirmation == "remove" ? "Remove SteamPlay-Intel?" : confirmation == "repair" ? "Repair SteamPlay-Intel?" : "Install or update SteamPlay-Intel?",
-                            isPresented: Binding(get: { confirmation != nil }, set: { if !$0 { confirmation = nil } }),
+                            isPresented: $showConfirmation,
                             titleVisibility: .visible) {
             Button(confirmation == "remove" ? "Remove" : "Continue", role: confirmation == "remove" ? .destructive : nil) {
-                if let operation = confirmation { model.perform(operation) }
-                confirmation = nil
+                model.perform(confirmation)
             }
-            Button("Cancel", role: .cancel) { confirmation = nil }
+            Button("Cancel", role: .cancel) { }
         } message: {
             Text(confirmation == "repair" ? "Quit Steam and all games first. Repair will stop leftover Wine processes in SteamPlay-Intel-owned prefixes and restore the managed integration." :
                  confirmation == "remove" ? "Restore Steam and remove the compatibility tool from its scan directory. Games, saves, and the reusable runtime will be preserved." :
                  "Install the native integration and Steamworks bridge together. No Wine rebuild.")
         }
+    }
+}
+
+struct GamePrefix: Decodable, Identifiable, Sendable {
+    let id: String
+    let appid: String
+    let name: String
+    let path: String
+    let library: String
+}
+
+struct PrefixesView: View {
+    @ObservedObject var model: InstallerModel
+    @State private var prefixes: [GamePrefix] = []
+    @State private var selection: String? = nil
+    @State private var search = ""
+    @State private var verbs = ""
+    @State private var output = ""
+    @State private var loading = false
+    @State private var confirmVerbs = false
+    private var selected: GamePrefix? { prefixes.first { $0.id == selection } }
+    private var filtered: [GamePrefix] {
+        prefixes.filter { search.isEmpty || $0.name.localizedCaseInsensitiveContains(search) || $0.appid.contains(search) }
+    }
+    private var canRun: Bool { selected != nil && !model.busy && !model.prefixBusy && !model.steamRunning }
+
+    private func refresh() {
+        guard !loading && !model.prefixBusy else { return }
+        loading = true
+        Task {
+            let result = await Task.detached(priority: .userInitiated) { LocalInstaller.invoke("prefix-manager.py", ["list"]) }.value
+            if result.code == 0, let decoded = try? JSONDecoder().decode([GamePrefix].self, from: Data(result.output.utf8)) {
+                prefixes = decoded
+                if !prefixes.contains(where: { $0.id == selection }) { selection = prefixes.first?.id }
+            } else { output = result.output.isEmpty ? "Could not read the prefix list." : result.output }
+            loading = false
+        }
+    }
+
+    private func run(_ operation: String, _ arguments: [String] = []) {
+        guard canRun, let item = selected else { return }
+        model.prefixBusy = true
+        output = "Running \(operation) for \(item.name)…"
+        Task {
+            let result = await Task.detached(priority: .userInitiated) {
+                LocalInstaller.invoke("prefix-manager.py", [operation, item.id] + arguments)
+            }.value
+            output = result.output + "\nExit status: \(result.code)"
+            model.prefixBusy = false
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("Game prefixes").font(.title2.weight(.semibold))
+                Spacer()
+                if loading || model.prefixBusy { ProgressView().controlSize(.small) }
+                Button { refresh() } label: { Image(systemName: "arrow.clockwise") }
+                    .help("Refresh prefix list").disabled(loading || model.prefixBusy)
+            }
+            TextField("Search games or app IDs", text: $search)
+            List(selection: $selection) {
+                ForEach(filtered) { item in
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(item.name).fontWeight(.medium)
+                        Text("App ID \(item.appid) · Wine 11.0 / WoW64").font(.caption).foregroundStyle(.secondary)
+                    }.tag(item.id)
+                }
+            }.frame(minHeight: 125, maxHeight: 200)
+            if prefixes.isEmpty && !loading {
+                Text("No managed prefixes yet. Launch a Windows game in Steam to create one.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            if let item = selected {
+                Text(item.path).font(.caption).foregroundStyle(.secondary).textSelection(.enabled).lineLimit(2)
+                HStack {
+                    Button("Open in Finder") { NSWorkspace.shared.open(URL(fileURLWithPath: item.path)) }
+                    Button("Wine Configuration") { run("winecfg") }.disabled(!canRun)
+                    Button("Registry Editor") { run("regedit") }.disabled(!canRun)
+                }
+                Divider()
+                HStack {
+                    TextField("Winetricks verbs (e.g. corefonts)", text: $verbs)
+                    Button("List verbs") { run("winetricks", ["list-all"]) }.disabled(!canRun)
+                    Button("Run") { confirmVerbs = true }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(!canRun || verbs.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+            Text(model.steamRunning ? "Quit Steam before modifying a prefix." : "Winetricks uses the selected prefix and bundled Wine. Some verbs require optional utilities such as cabextract.")
+                .font(.caption).foregroundStyle(.secondary)
+            if !output.isEmpty {
+                ScrollView {
+                    Text(output).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }.frame(minHeight: 70, maxHeight: 170)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(16)
+        .task { refresh() }
+        .confirmationDialog("Run Winetricks in this prefix?", isPresented: $confirmVerbs, titleVisibility: .visible) {
+            Button("Run Winetricks") {
+                run("winetricks", verbs.split(whereSeparator: { $0.isWhitespace }).map(String.init))
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { Text("Winetricks can download and install components and change the selected prefix. Game files are not removed.") }
     }
 }
 

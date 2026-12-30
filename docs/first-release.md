@@ -1,34 +1,30 @@
-# First-release preparation
+# First release candidate — developer test build
 
-The initial release is intended for native Intel Steam on the specifically
-verified Steam client build. It uses WineD3D, not additional graphics
-translators. The release installer must not require a Git checkout, compiler,
-Xcode command-line tools, MacPorts or a prior Wine installation.
+Scope: native Intel Steam on the currently fingerprinted Steam client, WineD3D,
+verified Steamworks bridge, standard first-time setup, and owned-prefix tools.
+No new graphics translator is included.
 
-## Runtime payload (developer build only)
+Quit Steam and SteamPlay-Intel, then on the developer Mac:
 
-After the real `fix-intel-steamclient32.py` probe succeeds, the exact loader
-checksum is recorded. A developer can build the app with
-`STEAMPLAY_INTEL_BUNDLE_RUNTIME=1 bash scripts/build-local-installer.sh`.
-The build packages the existing verified runtime, the built Steam shim and
-the two compatibility manifests. It does not include game prefixes or
-downloaded Valve client binaries. The app verifies the full payload
-inventory and can stage a fresh tool or roll back the old tool on failure.
-This path is scaffolding, not a finished release.
+    git pull
+    STEAMPLAY_INTEL_BUNDLE_RUNTIME=1 bash scripts/build-local-installer.sh
+    bash scripts/build-test-dmg.sh
 
-## Release blockers
+The app carries the runtime containing the exact previously verified i386
+loader, pinned relocatable Intel Python 3.13.18 (Astral python-build-standalone
+20261215), pinned Winetricks 20260125 and the existing Steam integration.
+The launcher in a packaged installation invokes its own Python; no developer
+toolchain is needed by the intended end-user path. The installer checks the
+Mach-O slice directly rather than invoking lipo. Valve proprietary files are
+downloaded locally from the pinned manifest, not redistributed in the DMG.
+Winetricks uses the selected owned prefix, with an exclusive session lock and
+stopped-Steam check; certain verbs require optional external utilities.
 
-- Real 32-bit Steamclient probe and actual Half-Life gameplay must pass.
-- Test first-time setup, launch, exit, relaunch, and install/update/repair/remove
-  from a clean compatible macOS account.
-- Bundle a relocatable Intel Python interpreter for installer and launcher.
-  Remove reliance on the macOS developer-tool stubs (including lipo) on
-  end-user machines. Audit all bundled Mach-O dependencies for relocatability.
-- Add the Prefixes tab and Winetricks with the selected owned prefix and the
-  bundled Wine runtime. Never silently modify an active game prefix.
-- Check upstream licensing, redistribution terms and source-code obligations
-  for the Wine build, shim, Python, dependencies and all included materials.
-  Keep Valve's proprietary packages as verified client-side downloads.
-- Produce and test the app-only DMG, including signing/notarization or clear
-  disclosure if unavailable. Do not claim compatibility with arbitrary Steam
-  client versions or arbitrary Windows games.
+The test DMG is not a public release. Build and verify on the real Mac,
+then test uninstall/reinstall without erasing any existing game data.
+For a true clean-prefix and no-developer-tools test, use a separate compatible
+macOS environment/account after restoring the native Steam integration.
+Test normal Steam launch, install/download, Half-Life fresh setup, gameplay,
+exit/relaunch, another 32-bit and 64-bit title where available, and remove/repair.
+Audit relocatable native dependencies and all upstream licenses/source-code
+obligations before public distribution. Ad-hoc signing is not notarization.
