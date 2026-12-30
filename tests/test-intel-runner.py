@@ -3,6 +3,8 @@
 No Steam data, Wine installation, or network access required.
 """
 import os
+import hashlib
+import json
 from pathlib import Path
 import shutil
 import shlex
@@ -74,6 +76,7 @@ if evaluator:
     print("installer-output")
 else:
     if "--hold" in args: time.sleep(120)
+    if "--game-fail" in args: sys.exit(19)
     print("game-output")
 '''
 
@@ -198,7 +201,27 @@ def check(runner):
             assert (data/"pfx/drive_c/windows/system32/d3d12.dll").read_bytes()==b"wine-original"
             assert not (data/"pfx/drive_c/windows/system32/metalvulkan.dll").exists()
             assert not (data/".steamplay-intel-renderer-active").exists()
+        failed=call("run",root/"game.exe","STEAMPLAY_INTEL_GRAPHICS=vkd3d","--expect-vkd3d","--game-fail")
+        assert failed.returncode==19,failed
+        assert (data/"pfx/drive_c/windows/system32/d3d12.dll").read_bytes()==b"wine-original"
+        assert not (data/".steamplay-intel-renderer-active").exists()
+        # Simulate the on-disk state left by a SIGKILL after native DLL copy.
+        journal=data/".steamplay-intel-renderer-active"
+        rel="syswow64/d3d9.dll"
+        target=data/"pfx/drive_c/windows"/rel
+        backup=journal/rel
+        backup.parent.mkdir(parents=True)
+        backup.write_bytes(b"wine-original")
+        (journal/"manifest.json").write_text(json.dumps([{
+            "path":rel,"original":hashlib.sha256(b"wine-original").hexdigest(),
+            "installed":hashlib.sha256(b"native-d3d").hexdigest(),"mode":0o644
+        }]))
+        target.write_bytes(b"native-d3d")
         assert call("run",root/"game.exe","STEAMPLAY_INTEL_GRAPHICS=wined3d").returncode==0
+        assert target.read_bytes()==b"wine-original"
+        assert not journal.exists()
+        assert "GRAPHICS_RECOVERING_INTERRUPTED_SESSION" in (data/"steamplay-intel-run.log").read_text()
+        print("INTEL_RUNNER_VULKAN_INTERRUPTED_SESSION_OK")
         print("INTEL_RUNNER_VULKAN_OVERLAY_RESTORE_OK")
         print("INTEL_RUNNER_GRAPHICS_SELECTION_OK")
         print("INTEL_RUNNER_NATIVE_PROCESS_RETIREMENT_OK")
