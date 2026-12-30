@@ -259,8 +259,25 @@ class Runner:
                 self.mark("PREFIX_INITIALIZING")
                 rc = self.execute([self.wine, "wineboot", "--init"], self.maintenance, timeout=600, stdout=self.log)
                 if rc: raise LaunchError("Wine prefix initialization failed", rc)
-                if not wow.is_dir() or not all((self.prefix / n).is_file() for n in ("user.reg", "system.reg")):
-                    raise LaunchError("Wine prefix initialization incomplete")
+                # wineboot can exit before wineserver persists the registry.
+                # Wine saves dirty registry branches periodically (30 seconds).
+                # Do not rerun wineboot or kill a healthy server just to force
+                # an immediate flush. This only applies to incomplete prefixes.
+                deadline = time.monotonic() + 65
+                required = (wow, self.prefix / "user.reg", self.prefix / "system.reg")
+                def missing():
+                    return [p.relative_to(self.prefix).as_posix() for p in required
+                            if not (p.is_dir() if p == wow else p.is_file())]
+                waiting = missing()
+                if waiting:
+                    self.mark("PREFIX_WAITING_FOR_REGISTRY")
+                while waiting and time.monotonic() < deadline:
+                    check_cancel()
+                    time.sleep(0.25)
+                    waiting = missing()
+                if waiting:
+                    raise LaunchError("Wine prefix initialization incomplete: missing " + ", ".join(waiting))
+                self.mark("PREFIX_INITIALIZATION_READY")
             for source, target in pairs: atomic_copy(source, target)
             atomic_text(stamp, expected)
             self.mark("PREFIX_STAGED")

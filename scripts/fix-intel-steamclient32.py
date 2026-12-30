@@ -156,13 +156,20 @@ def probe(report):
         exe=root/"probe.exe"
         run([compiler,ROOT/"tests/intel-steamclient32.c","-O2","-o",exe])
         data=root/"12345"
+        # Test the current checkout's prefix bootstrap, not the previously
+        # installed runner. Only the scratch tool view is created here.
+        probe_tool=root/"tool"
+        probe_tool.mkdir()
+        shutil.copy2(ROOT/"intel/tool/run",probe_tool/"run")
+        (probe_tool/"runtime").symlink_to(RUNTIME,target_is_directory=True)
+        (probe_tool/"bridge").symlink_to(TOOL/"bridge",target_is_directory=True)
         env=dict(ENV,STEAM_COMPAT_DATA_PATH=str(data),STEAM_COMPAT_APP_ID="12345",
                  WINESTEAMNOEXEC="0", PROTON_DISABLE_LSTEAMCLIENT="0",
                  WINEDLLOVERRIDES="mscoree,mshtml=",
-                 WINEDEBUG="err+all,fixme-all,+steamclient,+loaddll,+module")
+                 WINEDEBUG="err+all,fixme-all,+steamclient,+loaddll")
         try:
-            result = subprocess.run([sys.executable,str(TOOL/"run"),"runinprefix",str(exe)],
-                       env=env,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,timeout=240)
+            result = subprocess.run([sys.executable,str(probe_tool/"run"),"runinprefix",str(exe)],
+                       env=env,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,timeout=780)
             log=data/"steamplay-intel-run.log"
             log_text=log.read_text(errors="replace") if log.is_file() else ""
             report.write_text("PROBE_EXIT=" + str(result.returncode) + "\n"
@@ -172,7 +179,7 @@ def probe(report):
             if result.returncode or "INTEL_STEAMCLIENT32_REDIRECT_OK" not in result.stdout:
                 import re
                 selected=[line for line in log_text.splitlines()
-                          if re.search(r"INTEL_BRIDGE_|err:|steamclient|ntdll\.dll|probe\.exe", line, re.I)]
+                          if re.search(r"INTEL_BRIDGE_|err:|trace:steamclient:|probe\.exe", line, re.I)]
                 print("\n".join(selected[-50:]))
                 print("PROBE_REPORT",report)
                 raise RuntimeError("Real 32-bit Steamclient redirect test failed.")

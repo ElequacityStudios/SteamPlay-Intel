@@ -12,7 +12,7 @@ import tempfile
 import time
 
 FAKE = r'''#!{python}
-import os, pathlib, sys, time
+import os, pathlib, subprocess, sys, time
 args = sys.argv[1:]
 prefix = pathlib.Path(os.environ["WINEPREFIX"])
 with open(os.environ["MOCK_EVENTS"],"a") as f:
@@ -23,7 +23,11 @@ with open(os.environ["MOCK_EVENTS"],"a") as f:
         f.write("boot\n")
         assert "SteamGameId" not in os.environ
         (prefix / "drive_c/windows/syswow64").mkdir(parents=True,exist_ok=True)
-        for name in ("system.reg","user.reg"): (prefix/name).touch()
+        # Registry files appear AFTER wineboot exits, as with real wineserver.
+        subprocess.Popen([sys.executable, "-c",
+            "import pathlib,sys,time; time.sleep(0.8); p=pathlib.Path(sys.argv[1]); (p/'system.reg').touch(); (p/'user.reg').touch()", str(prefix)],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True)
         sys.exit(0)
     if args[0] == "winepath":
         print("converted-path")
@@ -123,6 +127,9 @@ def check(runner):
         assert call("getcompatpath").stdout.strip()==str(data)
         lines=events.read_text().splitlines()
         assert lines.count("boot")==1,lines
+        runner_log=(data/"steamplay-intel-run.log").read_text()
+        assert "PREFIX_WAITING_FOR_REGISTRY" in runner_log,runner_log
+        assert "PREFIX_INITIALIZATION_READY" in runner_log,runner_log
         assert lines.count("poll")==3,lines
         assert "server -w" in lines and "server -k" not in lines,lines
         hold=subprocess.Popen(cmd+["run",str(root/"game.exe"),"--hold"],env=env,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
@@ -141,6 +148,7 @@ def check(runner):
         print("INTEL_RUNNER_NATIVE_PROCESS_RETIREMENT_OK")
         print("INTEL_RUNNER_CONCURRENT_INSTALLERS_OK")
         print("INTEL_RUNNER_PREFIX_REUSE_OK")
+        print("INTEL_RUNNER_DELAYED_REGISTRY_OK")
         print("INTEL_RUNNER_STDOUT_AND_EXIT_STATUS_OK")
         print("INTEL_RUNNER_GAME_CANCELLATION_OK")
 
