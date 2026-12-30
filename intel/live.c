@@ -4,6 +4,7 @@
 #include "backend-mode.h"
 #include "webui.h"
 #include "request-string.h"
+#include "default-tool.h"
 #include "intel-webui-profile.h"
 #include "macho.h"
 #include "log.h"
@@ -42,7 +43,10 @@ typedef void *(*lookup_fn)(void *, const char *);
 static lookup_fn lookup_tool;
 typedef void *(*mapping_get_fn)(void *, uint32_t);
 typedef void (*mapping_set_fn)(void *, uint32_t, const char *, const char *, uint32_t);
-static mapping_get_fn find_mapping, find_app_tool;
+static mapping_get_fn find_mapping, find_app_tool, original_app_tool;
+typedef uint32_t (*platforms_fn)(void *, uint32_t);
+static platforms_fn valid_platforms;
+static atomic_uint default_log_count;
 static mapping_set_fn set_mapping;
 static const struct mach_header_64 *client;
 static intptr_t slide;
@@ -135,6 +139,29 @@ static int selected_mapping(uintptr_t mgr, uint32_t appid, char *out, size_t cap
     uintptr_t name = 0;
     if (!safe_read((uintptr_t)entry, &name, sizeof(name))) return 0;
     return !name || read_cstring(name, out, cap);
+}
+
+/* Follow NotProton's native fallback, not a cosmetic WebUI override.
+ * Retain Steam's own resolver for native games, existing mappings and
+ * known incompatible/unknown platform records. Never write mappings from
+ * inside this lookup; the registered tool has Steam-managed lifetime. */
+static void *default_windows_tool(void *self, uint32_t appid) {
+    if (!original_app_tool || !self) return NULL;
+    void *resolved = original_app_tool(self, appid);
+    if (resolved || !appid || !valid_platforms || !lookup_tool) return resolved;
+    unsigned char enabled = 0;
+    if (!safe_read((uintptr_t)self + 0x810, &enabled, 1) || enabled != 1) return NULL;
+    char mapping[256] = "";
+    int readable = selected_mapping((uintptr_t)self, appid, mapping, sizeof(mapping));
+    int other = readable && *mapping && strcmp(mapping, tool_name);
+    if (!readable || other) return NULL;
+    uint32_t platforms = valid_platforms(self, appid);
+    if (!np_intel_should_default(appid, platforms, false, true, readable, other)) return NULL;
+    void *tool = lookup_tool(self, tool_name);
+    if (!named_tool(tool)) return NULL;
+    if (atomic_fetch_add(&default_log_count, 1) < 64)
+        NP_LOG("INTEL_LIVE_DEFAULT_WINDOWS_TOOL appid=%u platforms=0x%x", appid, platforms);
+    return tool;
 }
 
 static void bool_field(struct writer *w, unsigned field, int value) {
@@ -301,22 +328,32 @@ static void *worker(void *unused) {
         NP_WARN("INTEL_LIVE_HOOKS_BLOCKED_BY_SIGNING_POLICY");
         return NULL;
     }
-    void *get_site = NULL, *set_site = NULL, *app_site = NULL;
+    void *get_site = NULL, *set_site = NULL, *app_site = NULL, *platform_site = NULL;
     if (np_intel_gate_validate(client, slide, &np_profile_mapping_get, &get_site) ||
         np_intel_gate_validate(client, slide, &np_profile_mapping_set, &set_site) ||
-        np_intel_gate_validate(client, slide, &np_profile_app_tool, &app_site)) {
+        np_intel_gate_validate(client, slide, &np_profile_app_tool, &app_site) ||
+        np_intel_gate_validate(client, slide, &np_profile_valid_platforms, &platform_site)) {
         NP_ERR("INTEL_LIVE_MAPPING_PROFILE_MISMATCH");
         return NULL;
     }
     find_mapping = (mapping_get_fn)get_site;
     set_mapping = (mapping_set_fn)set_site;
     find_app_tool = (mapping_get_fn)app_site;
+    valid_platforms = (platforms_fn)platform_site;
     NP_LOG("INTEL_LIVE_MAPPING_PROFILE_OK");
     NP_LOG("INTEL_LIVE_PRE_GATE_HOOK");
     if (np_intel_gate_install(client, slide)) {
         NP_ERR("INTEL_LIVE_GATE_INSTALL_FAILED"); return NULL;
     }
     NP_LOG("INTEL_LIVE_GATE_INSTALLED");
+    if (DobbyHook(app_site, (void *)default_windows_tool, (void **)&original_app_tool) == 0 && original_app_tool) {
+        find_app_tool = default_windows_tool;
+        NP_LOG("INTEL_LIVE_DEFAULT_WINDOWS_HOOK_OK");
+    } else {
+        NP_ERR("INTEL_LIVE_DEFAULT_WINDOWS_HOOK_FAILED");
+        /* Do not retry or call a possibly partially patched site. */
+        find_app_tool = original_app_tool;
+    }
     for (int i = 0; i < 300 && !np_intel_gate_manager(); ++i) usleep(100000);
     if (!np_intel_gate_manager()) { NP_WARN("INTEL_LIVE_MANAGER_NOT_SEEN"); return NULL; }
     NP_LOG("INTEL_LIVE_MANAGER_SEEN");

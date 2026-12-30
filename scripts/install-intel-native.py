@@ -149,6 +149,8 @@ def verify_current_profile():
         0xb65728: "764a7a6b323957809d674fb5bc94855a4791852bdb6b9661eb2186e976e7bd5e",
         0x94208: "bc60c6f1ac670a1147495f234a98ff2c6e26814ffc9c31ff047457a54b67b4e2",
         0x68257c: "791fe99172aa09f7632ce1949b05cf04c3ce7e404e7520d049dcc3fe37b8eeaa",
+        0x681bb0: "7101e71752c57e7e4941a816d4d257270ff78c3b995f54623f2e6e3093acf81f",
+        0x680564: "1c6af97c83b7851b9e6397689a273668126f7d505a419ead4f190e69d115dd08",
     }
     source = ACTIVE.parent / "steamclient.dylib"
     raw = intel_slice(source)

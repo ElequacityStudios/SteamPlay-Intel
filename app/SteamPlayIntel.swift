@@ -387,6 +387,7 @@ struct PrefixesView: View {
                     Button("Open in Finder") { NSWorkspace.shared.open(URL(fileURLWithPath: item.path)) }
                     Button("Wine Configuration") { run("winecfg") }.disabled(!canRun)
                     Button("Registry Editor") { run("regedit") }.disabled(!canRun)
+                    Button("Installed Programs") { run("uninstaller") }.disabled(!canRun)
                 }
                 Divider()
                 HStack {

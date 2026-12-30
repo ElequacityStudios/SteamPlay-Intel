@@ -14,6 +14,7 @@ EXPECTED = {
     "mapping_get": ("0x681d78", "36aaef8b61fad6ae60690a11e2674f8dfe1344452b15a4b4931fad5b8f87fccf"),
     "mapping_set": ("0x680a90", "82d8d91b6f168956b10ed5109dff7dcdd7d219b7a5e64b7e864870900c9a9ed7"),
     "app_tool": ("0x681bb0", "7101e71752c57e7e4941a816d4d257270ff78c3b995f54623f2e6e3093acf81f"),
+    "valid_platforms": ("0x680564", "1c6af97c83b7851b9e6397689a273668126f7d505a419ead4f190e69d115dd08"),
 }
 def require(ok, message):
     if not ok:
@@ -44,6 +45,7 @@ entries = {
     "mapping_get": only("CCompatManager::FindMapping"),
     "mapping_set": only("CCompatManager::InternalSpecifyCompatTool"),
     "app_tool": only("CCompatManager::FindToolForTargetApp"),
+    "valid_platforms": only("CCompatManager::GetValidPlatforms"),
 }
 require(all(len(v) == 1 for v in data["message_type_strings"].values()) and
         len(data["message_type_strings"]) == 5, "RTTI evidence changed")

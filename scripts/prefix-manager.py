@@ -90,7 +90,7 @@ def operate(entry,op,args):
         try: fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
         except BlockingIOError: raise RuntimeError("This prefix has an active session.")
         if steam_running(): raise RuntimeError("Steam started while preparing the prefix tool.")
-        if op in ("winecfg","regedit"):
+        if op in ("winecfg","regedit","uninstaller"):
             if args: raise RuntimeError("Unexpected arguments")
             command=[str(wine),op]
         elif op=="winetricks":
