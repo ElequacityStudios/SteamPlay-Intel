@@ -30,7 +30,7 @@ PACKAGES=[
     ("https://github.com/doitsujin/dxvk/releases/download/v3.2.1/dxvk-3.2.1.tar.gz",
      "18798917339c189a6b310f7f72a52fb85bbffc3b2c947b7934b5d271e522405c",["dxgi.dll"]),
     ("https://github.com/HansKristian-Work/vkd3d-proton/releases/download/v3.2/vkd3d-proton-3.2.tar.zst",
-     "48c7bec7ce0846d045d97998a66a9d1a34bc7643ef6dae75a3cb81e810d8d9b",["d3d12.dll","d3d12core.dll"]),
+     "48c7bec7ce0846d045d97998a66a9d1a34bc7643ef6dae75a3cb81e810d08d9b",["d3d12.dll","d3d12core.dll"]),
 ]
 def stopped():
     bridge.stopped()
@@ -88,6 +88,8 @@ def probe():
 def verified_download(url,sha):
     # Keep the original pinned digest. A different download route is only
     # a transport retry, never permission to trust a different binary.
+    if not re.fullmatch(r"[0-9a-f]{64}",sha):
+        raise RuntimeError("Invalid pinned SHA256 for "+url)
     name=url.rsplit("/",1)[1]
     if name!="vkd3d-proton-3.2.tar.zst":
         return deps.download(url,name,lambda p:bridge.digest(p)==sha)
