@@ -49,6 +49,8 @@ clang -arch x86_64 -DNP_UI_TRANSFORM_ONLY intel/ui-runtime.c tests/intel-ui-runt
 python3 scripts/test-intel-ui-runtime.py "$work/ui-fixture"
 clang -arch x86_64 -DNP_STARTUP_SWAP_ONLY intel/startup-handoff.c tests/intel-startup-handoff.c -o "$work/handoff-fixture"
 python3 scripts/test-intel-startup-handoff.py "$work/handoff-fixture"
+clang -arch x86_64 -O2 -Iintel tests/intel-webui-bool-abi.c -o "$work/webui-bool-fixture"
+"$work/webui-bool-fixture"
 echo "Building native SwiftUI installer..."
 app="$work/SteamPlay-Intel.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"

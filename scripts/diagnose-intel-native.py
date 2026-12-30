@@ -98,6 +98,15 @@ if recent(log):
                     print("NATIVE_CURRENT_SESSION WEBUI_ROUTE_TABLE_INVALID")
                 elif "refused to serve" in line:
                     print("NATIVE_CURRENT_SESSION WEBUI_REGISTRATION_REJECTED")
+                elif "route already exists before registration" in line:
+                    print("NATIVE_CURRENT_SESSION WEBUI_ROUTE_ALREADY_PRESENT")
+                elif "registration not found in native map" in line:
+                    result = re.search(r"accepted=([01]) index=(-?\d+)", line)
+                    print("NATIVE_CURRENT_SESSION WEBUI_REGISTRATION_NOT_FOUND", *(result.groups() if result else ()))
+                elif "registered entry failed descriptor/constructor validation" in line:
+                    print("NATIVE_CURRENT_SESSION WEBUI_REGISTERED_ENTRY_INVALID")
+                elif "native route verified" in line:
+                    print("NATIVE_CURRENT_SESSION WEBUI_NATIVE_ROUTE_VERIFIED")
                 elif "do not build their own messages" in line:
                     print("NATIVE_CURRENT_SESSION WEBUI_MESSAGE_CONSTRUCTOR_INVALID")
 

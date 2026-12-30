@@ -1,6 +1,7 @@
 // WebUI route registration for routes the macOS client does not serve.
 // Specific to the Steam beta client, which has a new UI.
 #include "webui.h"
+#include "webui-abi.h"
 #include "macho.h"
 #include "log.h"
 #include "ptr.h"
@@ -86,7 +87,7 @@ typedef int (*np_notify_fn)(uintptr_t transport, const char *name, uintptr_t mes
 typedef int (*np_parse_fn)(uintptr_t message, const void *bytes, uint32_t len);
 typedef uintptr_t (*np_job_factory_fn)(uintptr_t dispatcher, uintptr_t arg);
 typedef void      (*np_send_response_fn)(uintptr_t job, uintptr_t ctx);
-typedef int       (*np_register_fn)(uintptr_t registry, void *record);
+
 
 typedef struct {
     uintptr_t           descriptor[DESC_QWORDS];
@@ -413,6 +414,16 @@ int np_webui_register_route(const char *name, uintptr_t request_vptr,
         return 0;
     }
 
+    /* RegisterHandler rejects duplicate names. Query the actual map using the
+       fingerprint-validated lookup function, rather than trying to insert a
+       second route or borrowing an unrelated handler. */
+    const char *key = name;
+    int32_t prior = ((np_route_lookup_fn)g_lookup)(g_registry + REGISTRY_MAP_OFF, &key);
+    if (prior != -1) {
+        NP_ERR("webui: route already exists before registration (index=%d)", prior);
+        return 0;
+    }
+
     if (!g_clone_vptr && !borrow_from_served_route())
         return 0;
 
@@ -437,13 +448,35 @@ int np_webui_register_route(const char *name, uintptr_t request_vptr,
         response_new,
     };
 
-    int rc = ((np_register_fn)g_register_fn)(g_registry, record);
-    if (rc != 1) {
-        NP_ERR("webui: the client refused to serve %s (rc=%d)", name, rc);
+    /* A C++ bool is returned in AL, not all of EAX. On the success path
+       RegisterHandler's upper EAX bits may contain the registry pointer. */
+    bool accepted = ((np_register_fn)g_register_fn)(g_registry, record);
+    int32_t index = ((np_route_lookup_fn)g_lookup)(g_registry + REGISTRY_MAP_OFF, &key);
+    uintptr_t elements = 0;
+    int bound = 0;
+    if (index < 0 || !walk_routes(&elements, &bound) || index >= bound) {
+        NP_ERR("webui: registration not found in native map (accepted=%d index=%d)",
+               (int)accepted, index);
+        return 0;
+    }
+
+    uintptr_t elem = elements + (uintptr_t)index * ROUTE_STRIDE;
+    const uintptr_t *entry = (const uintptr_t *)elem;
+    /* RegisterHandler and DispatchJob independently confirm these offsets.
+       Only publish our handler if the registry owns this exact descriptor
+       and the two validated native message constructors. */
+    if (entry[1] != (uintptr_t)route->descriptor ||
+        entry[3] != request_new || entry[4] != response_new ||
+        *(const int32_t *)(elem + 40) < 0) {
+        NP_ERR("webui: registered entry failed descriptor/constructor validation (accepted=%d)",
+               (int)accepted);
         return 0;
     }
 
     g_route_count++;
+    if (!accepted)
+        NP_WARN("webui: register returned false but native entry was independently verified");
+    NP_LOG("webui: native route verified (accepted=%d index=%d)", (int)accepted, index);
     NP_LOG("webui: serving %s", name);
     return 1;
 }
