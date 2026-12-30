@@ -207,6 +207,25 @@ def analyze(data, profile):
                             "callers": len(actual_sites)}
     emit("WEBUI_NATIVE_TOOL_LOOKUP", name_lookup_evidence)
 
+    # The previously audited OS-list entry checks the same enabled byte
+    # before calling ResolveCompatToolForApp. Confirm both exact instructions
+    # and the function boundary on the local Intel build, not an ARM offset.
+    oslist_fn = image.text_base + 0x682054
+    oslist_ins = {ins.address:ins for ins in instructions(oslist_fn)}
+    check = oslist_ins.get(oslist_fn + 0x11)
+    branch = oslist_ins.get(oslist_fn + 0x18)
+    call = oslist_ins.get(oslist_fn + 0x49)
+    gate_args = sig.describe_operands(check) if check is not None else []
+    gate_ok = (check is not None and check.mnemonic == "cmp" and len(gate_args) == 2
+               and gate_args[0].get("base") == "rdi" and gate_args[0].get("offset") == 0x810
+               and gate_args[0].get("size") == 1 and gate_args[1].get("immediate") == "0x1"
+               and branch is not None and branch.mnemonic == "jne"
+               and call is not None and direct_call(call) == image.text_base + 0x682280)
+    oslist_evidence = {"function": fingerprint(oslist_fn), "corroborated":gate_ok,
+                       "gate":describe(check) if check is not None else None,
+                       "resolver":describe(call) if call is not None else None}
+    emit("WEBUI_OSLIST_ENTRY", oslist_evidence)
+
     # Bounded layout metadata from the actual Intel tool registration path.
     layouts = {}
     for name in (NAMES[0], NAMES[1], NAMES[2], NAMES[3], NAMES[5], NAMES[6], NAMES[7], NAMES[8], NAMES[9]):
@@ -219,7 +238,8 @@ def analyze(data, profile):
     return {"arch": "x86_64", "uuid": image.uuid, "sha256": hashlib.sha256(data).hexdigest(),
             "functions": symbols, "shared_calls": lookups, "registry_accessors": accessors,
             "parse_candidates": parse, "message_type_strings": messages,
-            "route_literals": routes, "native_tool_lookup": name_lookup_evidence, "layout_observations": layouts}
+            "route_literals": routes, "native_tool_lookup": name_lookup_evidence,
+            "oslist_entry":oslist_evidence, "layout_observations": layouts}
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)

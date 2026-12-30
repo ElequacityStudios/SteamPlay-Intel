@@ -21,6 +21,8 @@
 #include <limits.h>
 #include <errno.h>
 #include <sys/types.h>
+#include <dirent.h>
+#include <sys/stat.h>
 
 #ifndef NP_BUILD_REVISION
 #define NP_BUILD_REVISION "unversioned"
@@ -47,6 +49,8 @@ static mapping_get_fn find_mapping, find_app_tool, original_app_tool;
 typedef uint32_t (*platforms_fn)(void *, uint32_t);
 static platforms_fn valid_platforms;
 static atomic_uint default_log_count;
+static atomic_int startup_refresh_started;
+static atomic_int routes_ready;
 static mapping_set_fn set_mapping;
 static const struct mach_header_64 *client;
 static intptr_t slide;
@@ -147,6 +151,9 @@ static int selected_mapping(uintptr_t mgr, uint32_t appid, char *out, size_t cap
  * inside this lookup; the registered tool has Steam-managed lifetime. */
 static void *default_windows_tool(void *self, uint32_t appid) {
     if (!original_app_tool || !self) return NULL;
+    unsigned char initial = 0;
+    if (safe_read((uintptr_t)self + 0x810, &initial, 1) && initial <= 1)
+        np_intel_gate_prime(self);
     void *resolved = original_app_tool(self, appid);
     if (resolved || !appid || !valid_platforms || !lookup_tool) return resolved;
     unsigned char enabled = 0;
@@ -254,9 +261,80 @@ static int specify_tool(uintptr_t req, uintptr_t resp) {
     return 1;
 }
 
+/* This resolver otherwise exits before it can call FindToolForTargetApp.
+ * Do not change platform masks or pretend that a non-Windows game is valid. */
+static void prime_oslist_entry(void *address, DobbyRegisterContext *ctx) {
+    (void)address;
+    if (!ctx) return;
+    uintptr_t self = ctx->general.regs.rdi;
+    unsigned char enabled = 0;
+    if (safe_read(self + 0x810, &enabled, 1) && enabled <= 1) {
+        np_intel_gate_prime((void *)self);
+        if (!enabled) NP_LOG("INTEL_LIVE_OSLIST_GATE_PRIMED");
+    }
+}
+
+/* Re-emit an existing explicit mapping after tool registration, on the same
+ * native dispatch thread used by SpecifyCompatTool. Never clear a mapping,
+ * invent a selection, overwrite another tool or change its config/priority.
+ * Only consider our already-created, default-library game prefixes. */
+static void refresh_startup_mappings(void) {
+    if (atomic_load(&startup_refresh_started) || !atomic_load(&routes_ready)) return;
+    uintptr_t mgr = manager();
+    if (!mgr || !lookup_tool || !find_mapping || !set_mapping ||
+        !named_tool(lookup_tool((void *)mgr, tool_name))) return;
+    if (atomic_exchange(&startup_refresh_started, 1)) return;
+    const char *home = getenv("HOME");
+    char root[PATH_MAX];
+    if (!home || snprintf(root,sizeof(root),"%s/Library/Application Support/Steam/steamapps/compatdata",home) >= (int)sizeof(root)) return;
+    DIR *dir = opendir(root);
+    if (!dir) return;
+    uint32_t ids[256];
+    size_t count = 0;
+    struct dirent *ent;
+    while (count < sizeof(ids)/sizeof(ids[0]) && (ent = readdir(dir))) {
+        const char *name = ent->d_name;
+        if (!*name || strspn(name,"0123456789") != strlen(name)) continue;
+        char *end = NULL;
+        unsigned long value = strtoul(name,&end,10);
+        if (!end || *end || !value || value > UINT32_MAX) continue;
+        char marker[PATH_MAX];
+        struct stat st;
+        if (snprintf(marker,sizeof(marker),"%s/%s/.steamplay-intel",root,name) >= (int)sizeof(marker) ||
+            lstat(marker,&st) || !S_ISREG(st.st_mode)) continue;
+        FILE *f = fopen(marker,"r");
+        if (!f) continue;
+        char owned[64] = "";
+        int ok = fgets(owned,sizeof(owned),f) && !strcmp(owned,"steamplay-intel-v1\n");
+        fclose(f);
+        if (ok) ids[count++] = (uint32_t)value;
+    }
+    closedir(dir);
+    unsigned refreshed = 0;
+    for (size_t i=0; i<count; ++i) {
+        struct { uintptr_t name, config; uint32_t priority; } entry;
+        void *mapping = find_mapping((void *)mgr, ids[i]);
+        char name[256], config[512] = "";
+        if (!mapping || !safe_read((uintptr_t)mapping,&entry,sizeof(entry)) ||
+            !read_cstring(entry.name,name,sizeof(name)) || strcmp(name,tool_name) ||
+            (entry.config && !read_cstring(entry.config,config,sizeof(config)))) continue;
+        if (entry.priority != 250) continue; /* only explicit per-game choices */
+        set_mapping((void *)mgr,ids[i],tool_name,config,entry.priority);
+        char actual[256];
+        int ok = selected_mapping(mgr,ids[i],actual,sizeof(actual)) && !strcmp(actual,tool_name);
+        int active = find_app_tool && named_tool(find_app_tool((void *)mgr,ids[i]));
+        NP_LOG("INTEL_LIVE_STARTUP_MAPPING appid=%u selected=%d active=%d",ids[i],ok,active);
+        if (ok) ++refreshed;
+    }
+    NP_LOG("INTEL_LIVE_STARTUP_REFRESH_DONE count=%u",refreshed);
+}
+
 static void install_service(void *address, DobbyRegisterContext *ctx) {
     (void)address; (void)ctx;
-    if (atomic_exchange(&registration_started, 1)) return;
+    if (atomic_exchange(&registration_started, 1)) {
+        refresh_startup_mappings();
+        return;
+    }
     uintptr_t req = np_rtti_vptr(client, slide, code, code_size,
                                 "37CCompatManager_GetCompatTools_Request");
     uintptr_t resp = np_rtti_vptr(client, slide, code, code_size,
@@ -285,6 +363,8 @@ static void install_service(void *address, DobbyRegisterContext *ctx) {
         return;
     }
     NP_LOG("INTEL_LIVE_SPECIFY_ROUTE_OK");
+    atomic_store(&routes_ready, 1);
+    refresh_startup_mappings();
 }
 
 static void *worker(void *unused) {
@@ -328,11 +408,12 @@ static void *worker(void *unused) {
         NP_WARN("INTEL_LIVE_HOOKS_BLOCKED_BY_SIGNING_POLICY");
         return NULL;
     }
-    void *get_site = NULL, *set_site = NULL, *app_site = NULL, *platform_site = NULL;
+    void *get_site = NULL, *set_site = NULL, *app_site = NULL, *platform_site = NULL, *oslist_site = NULL;
     if (np_intel_gate_validate(client, slide, &np_profile_mapping_get, &get_site) ||
         np_intel_gate_validate(client, slide, &np_profile_mapping_set, &set_site) ||
         np_intel_gate_validate(client, slide, &np_profile_app_tool, &app_site) ||
-        np_intel_gate_validate(client, slide, &np_profile_valid_platforms, &platform_site)) {
+        np_intel_gate_validate(client, slide, &np_profile_valid_platforms, &platform_site) ||
+        np_intel_gate_validate(client, slide, &np_profile_oslist_entry, &oslist_site)) {
         NP_ERR("INTEL_LIVE_MAPPING_PROFILE_MISMATCH");
         return NULL;
     }
@@ -346,6 +427,9 @@ static void *worker(void *unused) {
         NP_ERR("INTEL_LIVE_GATE_INSTALL_FAILED"); return NULL;
     }
     NP_LOG("INTEL_LIVE_GATE_INSTALLED");
+    if (DobbyInstrument(oslist_site, prime_oslist_entry) == 0)
+        NP_LOG("INTEL_LIVE_OSLIST_ENTRY_HOOK_OK");
+    else NP_ERR("INTEL_LIVE_OSLIST_ENTRY_HOOK_FAILED");
     if (DobbyHook(app_site, (void *)default_windows_tool, (void **)&original_app_tool) == 0 && original_app_tool) {
         find_app_tool = default_windows_tool;
         NP_LOG("INTEL_LIVE_DEFAULT_WINDOWS_HOOK_OK");

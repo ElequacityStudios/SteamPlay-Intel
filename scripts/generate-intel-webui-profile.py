@@ -64,6 +64,13 @@ entry = lookup["function"]
 out.append("static const struct np_intel_gate_profile np_profile_tool_lookup = {")
 out.append("  .uuid = %s, .entry_offset = %s, .enabled_offset = 0x810," % (arr(data["uuid"], 16), entry["relative"]))
 out.append("  .prefix_sha256 = %s };" % arr(entry["prefix_sha256"], 32))
+oslist = data["oslist_entry"]
+require(oslist["corroborated"] and oslist["function"]["relative"] == "0x682054"
+        and oslist["function"]["prefix_size"] == 64, "native OS-list gate evidence changed")
+entry = oslist["function"]
+out.append("static const struct np_intel_gate_profile np_profile_oslist_entry = {")
+out.append("  .uuid = %s, .entry_offset = %s, .enabled_offset = 0x810," % (arr(data["uuid"], 16), entry["relative"]))
+out.append("  .prefix_sha256 = %s };" % arr(entry["prefix_sha256"], 32))
 path = Path(sys.argv[2])
 path.parent.mkdir(parents=True, exist_ok=True)
 path.write_text("\n".join(out) + "\n")

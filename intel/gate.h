@@ -17,6 +17,8 @@ int np_intel_gate_validate(const struct mach_header_64 *, intptr_t,
                           const struct np_intel_gate_profile *, void **);
 int np_intel_gate_install(const struct mach_header_64 *, intptr_t);
 uintptr_t np_intel_gate_manager(void);
+/* Only call for a manager from an audited native entry point. */
+void np_intel_gate_prime(void *self);
 #ifdef NP_INTEL_GATE_FIXTURE
 int np_intel_gate_install_fixture(const struct mach_header_64 *, intptr_t,
                                  const struct np_intel_gate_profile *);

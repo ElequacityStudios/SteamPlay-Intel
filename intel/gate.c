@@ -16,6 +16,11 @@ static void *hook_site;
 static uint32_t enabled_offset;
 static _Atomic(uintptr_t) last_manager;
 uintptr_t np_intel_gate_manager(void) { return atomic_load(&last_manager); }
+void np_intel_gate_prime(void *self) {
+    if (!self || !enabled_offset) return;
+    *((unsigned char *)self + enabled_offset) = 1;
+    atomic_store(&last_manager, (uintptr_t)self);
+}
 
 int np_intel_gate_validate(const struct mach_header_64 *mh, intptr_t slide,
                           const struct np_intel_gate_profile *profile, void **out) {
