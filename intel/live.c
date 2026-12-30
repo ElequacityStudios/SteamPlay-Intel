@@ -25,6 +25,8 @@
 /* Inspect Darwin code signing status; never change kernel policy. */
 extern void np_ui_enable(void);
 extern void np_startup_restore(const char *);
+extern int np_session_ui_swap(int);
+static atomic_int session_ui_active;
 extern int csops(pid_t pid, unsigned int ops, void *useraddr, size_t usersize);
 #define NP_CS_HARD 0x00000100u
 #define NP_CS_KILL 0x00000200u
@@ -128,7 +130,15 @@ static void *worker(void *unused) {
     }
     lookup_tool = (lookup_fn)site;
     NP_LOG("INTEL_LIVE_PROFILE_VALIDATED");
-    np_ui_enable();
+    const char *session_ui = getenv("STEAMPLAY_INTEL_SESSION_UI");
+    if (session_ui && !strcmp(session_ui,"1")) {
+        if (np_session_ui_swap(1) >= 0)
+            atomic_store(&session_ui_active,1);
+        else
+            np_ui_enable(); /* read-time fallback if the staged swap fails */
+    } else {
+        np_ui_enable();
+    }
     if (!np_backend_enabled()) {
         NP_LOG("INTEL_LIVE_UI_ONLY_MODE");
         return NULL;
@@ -188,13 +198,19 @@ static void start_trial(void) {
     }
     if (strcmp(actual, canonical) != 0) {
         NP_LOG("INTEL_LIVE_BOOTSTRAP_ONLY");
+        /* Restore a UI asset left by an interrupted prior session before
+           allowing Steam to verify its installation. */
+        const char *session_ui=getenv("STEAMPLAY_INTEL_SESSION_UI");
+        if (session_ui && !strcmp(session_ui,"1"))
+            np_session_ui_swap(0);
         return;
     }
     /* The signed image has been mapped by exec; restore original file bytes
        before Steam verifies its installation. Runtime signing guard remains. */
     np_startup_restore(expected);
     const char *runtime_ui = getenv("STEAMPLAY_INTEL_RUNTIME_UI");
-    if (runtime_ui && !strcmp(runtime_ui,"1") && np_backend_enabled()) {
+    const char *session_ui=getenv("STEAMPLAY_INTEL_SESSION_UI");
+    if (runtime_ui && !strcmp(runtime_ui,"1") && np_backend_enabled() && !(session_ui && !strcmp(session_ui,"1"))) {
         NP_LOG("INTEL_LIVE_SELECTIVE_CHILD_INSERT");
     } else if (unsetenv("DYLD_INSERT_LIBRARIES") != 0) {
         NP_ERR("INTEL_LIVE_CHILD_ENV_CLEANUP_FAILED");
@@ -204,4 +220,11 @@ static void start_trial(void) {
     pthread_t thread;
     if (!pthread_create(&thread, NULL, worker, NULL)) pthread_detach(thread);
     else NP_ERR("INTEL_LIVE_THREAD_FAILED");
+}
+
+/* No thread joins or code-hook removal on exit; just restore the known UI asset. */
+__attribute__((destructor))
+static void finish_trial(void) {
+    if (atomic_exchange(&session_ui_active,0))
+        np_session_ui_swap(0);
 }

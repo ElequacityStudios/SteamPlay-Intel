@@ -190,7 +190,9 @@ static FILE *hook_fopen(const char *path,const char *mode) {
  * No global environment changes and no system-library code patching. */
 static int keep_insert(const char *path) {
     const char *active=getenv("STEAMPLAY_INTEL_ACTIVE_EXE");
-    return path && ((active && !strcmp(path,active)) || (np_backend_enabled() && helper_path(path)));
+    const char *session=getenv("STEAMPLAY_INTEL_SESSION_UI");
+    return path && ((active && !strcmp(path,active)) ||
+                    (!(session && !strcmp(session,"1")) && np_backend_enabled() && helper_path(path)));
 }
 static int clean_env(const char *path,char *const envp[],char ***out) {
     *out=NULL;

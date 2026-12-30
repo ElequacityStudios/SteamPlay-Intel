@@ -46,12 +46,21 @@ try:
     wanted = str(state / "libsteamplay-intel-live.dylib")
     print("NATIVE_INSERT_DECLARED", env.get("DYLD_INSERT_LIBRARIES") == wanted)
     print("NATIVE_RUNTIME_UI_DECLARED", env.get("STEAMPLAY_INTEL_RUNTIME_UI") == "1")
+    print("NATIVE_SESSION_UI_DECLARED", env.get("STEAMPLAY_INTEL_SESSION_UI") == "1")
 except (OSError, ValueError, TypeError):
     print("NATIVE_INSERT_DECLARED unknown")
 
 print("NATIVE_UI_ORIGINAL_ON_DISK",
       digest(active / "steamui/chunk~5ad53110ba.js") ==
       "507db07fded9662e992e7329aa06e4a1ae1a8d2f7c2b4ac98c5ee01831460e43")
+ui_record = state / "ui-session.txt"
+if ui_record.is_file():
+    hashes = ui_record.read_text().splitlines()
+    current = digest(active / "steamui/chunk~5ad53110ba.js")
+    print("NATIVE_SESSION_UI_STATE", "patched" if len(hashes)==2 and current==hashes[1] else "original" if hashes and current==hashes[0] else "unknown")
+running = subprocess.run(["/usr/bin/pgrep", "-x", "steam_osx"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+pids = {line.strip() for line in running.stdout.splitlines() if line.strip().isdigit()}
+print("NATIVE_STEAM_RUNNING", bool(pids))
 for label, cfg in (("outer", steam / "steam.cfg"), ("inner", active / "steam.cfg")):
     settings = []
     if cfg.is_file():
@@ -75,6 +84,8 @@ if recent(log):
     lines = raw.splitlines()
     starts = [i for i,line in enumerate(lines) if "INTEL_LIVE_LIBRARY_LOADED" in line]
     if starts:
+        session_pid = re.search(r"pid=(\d+)", lines[starts[-1]])
+        print("NATIVE_CURRENT_SESSION_RUNNING", bool(session_pid and session_pid.group(1) in pids))
         current = lines[starts[-1]:]
         for marker in sorted(set(re.findall(r"INTEL_LIVE_[A-Z_]+", "\n".join(current)))):
             print("NATIVE_CURRENT_SESSION", marker)

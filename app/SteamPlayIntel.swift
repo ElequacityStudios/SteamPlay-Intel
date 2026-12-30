@@ -78,7 +78,7 @@ final class InstallerModel: ObservableObject {
             backendEnabled = status.output.contains("INTEL_NATIVE_BACKEND_MODE backend")
             // A successful installation or hook test is NOT a working game runner.
             let live = status.output.components(separatedBy: "\n").filter { $0.hasPrefix("NATIVE_CURRENT_SESSION ") }.joined(separator: "\n")
-            ready = live.contains("INTEL_LIVE_GET_TOOLS_OK") && live.contains("INTEL_LIVE_RUNTIME_UI_SERVED") &&
+            ready = status.output.contains("NATIVE_CURRENT_SESSION_RUNNING True") && live.contains("INTEL_LIVE_GET_TOOLS_OK") && (live.contains("INTEL_LIVE_RUNTIME_UI_SERVED") || live.contains("INTEL_LIVE_SESSION_UI_APPLIED")) &&
                 !live.contains("INTEL_LIVE_ROUTE_REGISTRATION_FAILED") && !live.contains("INTEL_LIVE_HOOKS_BLOCKED_BY_SIGNING_POLICY")
             hasError = result.code != 0
             if hasError {
@@ -88,7 +88,13 @@ final class InstallerModel: ObservableObject {
             } else if ready {
                 message = "Tool-list service responded. Game launching remains experimental."
             } else if installed {
-                message = backendEnabled ? "Installed — experimental backend not verified." : "Installed — UI-only diagnostic mode."
+                if !steamRunning {
+                    message = backendEnabled ? "Native hooks configured for next launch." : "UI-only mode configured for next launch."
+                } else if live.contains("INTEL_LIVE_SESSION_UI_APPLIED") {
+                    message = "Compatibility UI patch applied — tool service not verified."
+                } else {
+                    message = backendEnabled ? "Installed — experimental backend not verified." : "Installed — UI-only diagnostic mode."
+                }
             } else {
                 message = "Not installed."
             }

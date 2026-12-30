@@ -256,6 +256,7 @@ def install(pin=False, runtime_ui=False):
     env.pop("STEAMPLAY_INTEL_PROBE_ONLY", None)
     if runtime_ui:
         env["STEAMPLAY_INTEL_RUNTIME_UI"] = "1"
+        env["STEAMPLAY_INTEL_SESSION_UI"] = "1"
         env["STEAMPLAY_INTEL_STARTUP_HANDOFF"] = "1"
         env["STEAMPLAY_INTEL_STATE_DIR"] = str(STATE)
     metadata["LSEnvironment"] = env
@@ -293,15 +294,25 @@ def install(pin=False, runtime_ui=False):
                     os.chmod(cfg, stat.S_IMODE(target.stat().st_mode))
                 changes.insert(i, (target, cfg))
             if runtime_ui:
-                # Restore Valve's original JS if the old disk trial is present.
-                # Never write transformed bytes to Steam's UI again.
+                # Stage the known-good UI transformation for use only after the
+                # native bootstrapper hands off. Keep the original in place
+                # between sessions and before any update verification.
+                records = json.loads((UI_STATE / "manifest.json").read_text())
+                item = next(x for x in records if Path(x["path"]) == UI)
+                original_ui = UI_STATE / item["backup"]
+                if sha(original_ui) != item["original_sha"]:
+                    raise RuntimeError("UI original backup mismatch.")
                 if ui_bytes is None:
-                    records = json.loads((UI_STATE / "manifest.json").read_text())
-                    item = next(x for x in records if Path(x["path"]) == UI)
-                    original_ui = UI_STATE / item["backup"]
-                    if sha(original_ui) != item["original_sha"]:
-                        raise RuntimeError("UI original backup mismatch.")
-                    changes.append((UI, original_ui))
+                    if sha(UI) != item["patched_sha"]:
+                        raise RuntimeError("SteamUI changed during staging.")
+                    atomic_copy(original_ui, UI)
+                    ui_bytes = ui_repair_bytes()
+                if ui_bytes is None or hashlib.sha256(ui_bytes).hexdigest() != item["patched_sha"]:
+                    raise RuntimeError("UI patch verification failed.")
+                staged_ui = tmp / UI.name
+                staged_ui.write_bytes(ui_bytes)
+                os.chmod(staged_ui, stat.S_IMODE(UI.stat().st_mode))
+                changes.append((UI, staged_ui))
             elif ui_bytes is not None:
                 staged_ui = tmp / UI.name
                 staged_ui.write_bytes(ui_bytes)
@@ -349,12 +360,16 @@ def install(pin=False, runtime_ui=False):
                 atomic_copy(client, STATE / "steam_osx.signed")
                 (STATE / "client-handoff.txt").write_text(active_record["original"] + "\n" + active_record["patched"] + "\n")
                 (STATE / "backend-mode").write_text("ui-only\n")
+                ui_record = next(item for item in info if item["path"] == str(UI))
+                atomic_copy(BACKUP / ui_record["backup"], STATE / "steamui.original")
+                atomic_copy(staged_ui, STATE / "steamui.patched")
+                (STATE / "ui-session.txt").write_text(ui_record["original"] + "\n" + ui_record["patched"] + "\n")
             stopped()
             if any(sha(Path(item["path"])) != item["original"] for item in info):
                 raise RuntimeError("Steam files changed while staging.")
             for target, new in changes:
                 # Leave Valve's client on disk until native bootstrap handoff.
-                if runtime_ui and target == ACTIVE:
+                if runtime_ui and target in (ACTIVE, UI):
                     continue
                 atomic_copy(new, target)
             run("/usr/bin/codesign", "--verify", "--strict", APP)
@@ -373,9 +388,10 @@ def install(pin=False, runtime_ui=False):
             print("INTEL_NATIVE_CLIENT_UPDATE_PIN_ACTIVE")
             print("Steam client updates temporarily inhibited; restore to resume normal updates.")
             print("INTEL_NATIVE_DUAL_CONFIG_PIN_OK")
-            print("Compatibility UI asset verified; read-time mode:", runtime_ui)
+            print("Compatibility UI asset verified; session-scoped fallback:", runtime_ui)
             if runtime_ui:
                 print("INTEL_NATIVE_STARTUP_HANDOFF_PREPARED")
+                print("INTEL_NATIVE_SESSION_UI_PREPARED")
         else:
             print("Steam updates remain enabled and may replace modified files.")
 

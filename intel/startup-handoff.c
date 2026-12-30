@@ -149,4 +149,50 @@ void np_startup_restore(const char *path) {
     marker(rc<0?"INTEL_LIVE_HANDOFF_RESTORE_SKIPPED":rc==1?"INTEL_LIVE_HANDOFF_ORIGINAL_PRESENT":"INTEL_LIVE_HANDOFF_ORIGINAL_RESTORED");
     pthread_mutex_unlock(&lock);
 }
+
+/* Session-scoped fallback for the UI asset already verified by the installer.
+ * Apply only after the audited client image has appeared. Undo before the
+ * next bootstrapper verification, on orderly process exit, or uninstall.
+ * A forced termination may leave the patch until the next startup. */
+static int ui_record(char target[PATH_MAX],char original[65],char patched[65],
+                     char old[PATH_MAX],char replacement[PATH_MAX]) {
+    const char *enabled=getenv("STEAMPLAY_INTEL_SESSION_UI");
+    const char *active=getenv("STEAMPLAY_INTEL_ACTIVE_EXE");
+    const char *state=getenv("STEAMPLAY_INTEL_STATE_DIR");
+    if(!enabled || strcmp(enabled,"1") || !active || !state ||
+       state[0]!='/' || active[0]!='/')return 0;
+    struct stat st;
+    if(lstat(state,&st) || !S_ISDIR(st.st_mode) || st.st_uid!=geteuid() || (st.st_mode&077))return 0;
+    const char *end=strrchr(active,'/');
+    if(!end || strcmp(end+1,"steam_osx"))return 0;
+    int a=snprintf(target,PATH_MAX,"%.*s/steamui/chunk~5ad53110ba.js",(int)(end-active),active);
+    int b=snprintf(old,PATH_MAX,"%s/steamui.original",state);
+    int c=snprintf(replacement,PATH_MAX,"%s/steamui.patched",state);
+    char path[PATH_MAX];
+    int d=snprintf(path,sizeof(path),"%s/ui-session.txt",state);
+    if(a<0 || b<0 || c<0 || d<0 || a>=PATH_MAX || b>=PATH_MAX || c>=PATH_MAX || d>=PATH_MAX)return 0;
+    int fd=open(path,O_RDONLY|O_NOFOLLOW|O_CLOEXEC);
+    if(fd<0)return 0;
+    char data[131];
+    ssize_t n=read(fd,data,sizeof(data));
+    close(fd);
+    if(n!=130 || data[64]!='\n' || data[129]!='\n')return 0;
+    memcpy(original,data,64);original[64]=0;
+    memcpy(patched,data+65,64);patched[64]=0;
+    return valid_hash(original) && valid_hash(patched);
+}
+int np_session_ui_swap(int enable) {
+    char target[PATH_MAX],original[65],patched[65],old[PATH_MAX],replacement[PATH_MAX];
+    if(!ui_record(target,original,patched,old,replacement))return -1;
+    int rc=enable ? np_intel_swap_checked(target,replacement,original,patched)
+                  : np_intel_swap_checked(target,old,patched,original);
+    if(enable)
+        marker(rc<0?"INTEL_LIVE_SESSION_UI_FAILED":"INTEL_LIVE_SESSION_UI_APPLIED");
+    else if(rc==0)
+        marker("INTEL_LIVE_SESSION_UI_RESTORED");
+    else if(rc<0)
+        marker("INTEL_LIVE_SESSION_UI_RESTORE_SKIPPED");
+    return rc;
+}
+
 #endif
