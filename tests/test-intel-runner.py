@@ -52,6 +52,15 @@ with open(os.environ["MOCK_EVENTS"],"a") as f:
             assert os.environ["CX_ACTIVE_GRAPHICS_BACKEND"] == "dxmt"
             assert pathlib.Path(os.environ["WINEDLLPATH_PREPEND"]).is_dir()
             assert not any(a.startswith("STEAMPLAY_INTEL_GRAPHICS=") for a in args)
+        elif "--expect-dxvk" in args or "--expect-vkd3d" in args:
+            assert os.environ["CX_ACTIVE_GRAPHICS_BACKEND"]=="wined3d"
+            assert os.environ["CX_LIBVULKAN"].endswith("metalvulkan.so")
+            assert "d3d9,dxgi,d3d11,d3d10core=n" in os.environ["WINEDLLOVERRIDES"]
+            assert (prefix/"drive_c/windows/syswow64/d3d9.dll").read_bytes()==b"native-d3d"
+            if "--expect-vkd3d" in args:
+                assert "d3d12,d3d12core=n" in os.environ["WINEDLLOVERRIDES"]
+                assert (prefix/"drive_c/windows/system32/d3d12.dll").read_bytes()==b"native-d3d"
+            assert not any(a.startswith("STEAMPLAY_INTEL_GRAPHICS=") for a in args)
         else:
             assert os.environ["CX_ACTIVE_GRAPHICS_BACKEND"] == "wined3d"
             assert "WINEDLLPATH_PREPEND" not in os.environ
@@ -168,6 +177,29 @@ def check(runner):
         assert dx.returncode==0,dx
         assert (data/"pfx/drive_c/windows/system32/winemetal.dll").is_file()
         assert call("run",root/"game.exe","STEAMPLAY_INTEL_GRAPHICS=wined3d").returncode==0
+        # A matched native Vulkan stack is staged only inside this game's
+        # prefix. Original builtins must be restored, even on game failure.
+        metal=runtime/"lib/renderers/metalvulkan"
+        for arch,folder in (("x86_64-windows","system32"),("i386-windows","syswow64")):
+            for name in ("d3d9.dll","dxgi.dll","d3d11.dll","d3d10core.dll") + (("d3d12.dll","d3d12core.dll") if folder=="system32" else ()):
+                p=metal/arch/name; p.parent.mkdir(parents=True,exist_ok=True); p.write_bytes(b"native-d3d")
+                original=data/"pfx/drive_c/windows"/folder/name
+                original.parent.mkdir(parents=True,exist_ok=True)
+                original.write_bytes(b"wine-original")
+            p=runtime/"lib/wine"/arch/"metalvulkan.dll"; p.write_bytes(b"mock-module")
+        unix=runtime/"lib/wine/x86_64-unix"
+        (unix/"metalvulkan").mkdir()
+        for p in (unix/"metalvulkan.so",unix/"metalvulkan/libMoltenVK.dylib",unix/"metalvulkan/MoltenVK_icd.json"):
+            p.write_bytes(b"mock")
+        for backend in ("dxvk","vkd3d"):
+            result=call("run",root/"game.exe","STEAMPLAY_INTEL_GRAPHICS="+backend,"--expect-"+backend)
+            assert result.returncode==0,result
+            assert (data/"pfx/drive_c/windows/syswow64/d3d9.dll").read_bytes()==b"wine-original"
+            assert (data/"pfx/drive_c/windows/system32/d3d12.dll").read_bytes()==b"wine-original"
+            assert not (data/"pfx/drive_c/windows/system32/metalvulkan.dll").exists()
+            assert not (data/".steamplay-intel-renderer-active").exists()
+        assert call("run",root/"game.exe","STEAMPLAY_INTEL_GRAPHICS=wined3d").returncode==0
+        print("INTEL_RUNNER_VULKAN_OVERLAY_RESTORE_OK")
         print("INTEL_RUNNER_GRAPHICS_SELECTION_OK")
         print("INTEL_RUNNER_NATIVE_PROCESS_RETIREMENT_OK")
         print("INTEL_RUNNER_CONCURRENT_INSTALLERS_OK")

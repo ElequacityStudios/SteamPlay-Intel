@@ -15,7 +15,7 @@ import stat
 import subprocess
 import sys
 import tempfile
-from release_deps import python_into, dxmt_into
+from release_deps import python_into, dxmt_into, metalvulkan_into
 
 HOME = Path.home()
 SUP = HOME / "Library/Application Support/SteamPlay-Intel"
@@ -107,6 +107,7 @@ def package(resources):
         (stage/"run").chmod(0o755)
         python_into(stage/"python")
         dxmt_into(stage/"runtime")
+        metalvulkan_into(stage/"runtime")
         data = {"format":1,"architecture":"x86_64","loader_sha256":record["sha256"],
                 "files":inventory(stage)}
         m = Path(td)/"runtime-payload.json"

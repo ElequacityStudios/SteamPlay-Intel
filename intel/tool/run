@@ -3,6 +3,7 @@
 # GPL-3.0; lifecycle informed by Valve Proton and NotProton.
 import contextlib
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -179,6 +180,7 @@ class Runner:
         self.env["PATH"] = str(self.runtime / "bin") + os.pathsep + self.env.get("PATH", "/usr/bin:/bin")
         self.env.setdefault("CX_ACTIVE_GRAPHICS_BACKEND", "wined3d")
         self.env.pop("WINEDLLPATH_PREPEND", None)
+        self.graphics_journal = self.data / ".steamplay-intel-renderer-active"
         self.env.setdefault("WINEMSYNC", "0")
         self.env.setdefault("WINEDEBUG", "err+all,fixme-all,+steamclient,+steam")
         self.appid = self.env.get("STEAM_COMPAT_APP_ID") or self.env.get("SteamAppId") or self.data.name
@@ -237,6 +239,11 @@ class Runner:
             if self.marker.exists() and self.marker.read_text().strip() != "steamplay-intel-v1":
                 raise LaunchError("Unrecognized prefix ownership marker", 65)
             if not self.marker.exists(): atomic_text(self.marker, "steamplay-intel-v1\n")
+            if self.graphics_journal.exists() or self.graphics_journal.is_symlink():
+                self.mark("GRAPHICS_RECOVERING_INTERRUPTED_SESSION")
+                rc=self.execute([self.server,"-w"],self.maintenance,timeout=60,stdout=self.log)
+                if rc: raise LaunchError("Previous graphics session is still active",rc)
+                self.restore_graphics()
             if not self.wine.is_file() or not self.server.is_file(): raise LaunchError("Wine runtime missing", 66)
             if not (self.client / "steamclient.dylib").is_file(): raise LaunchError("Native Steam client missing", 66)
             wow = self.prefix / "drive_c/windows/syswow64"
@@ -284,6 +291,121 @@ class Runner:
             self.mark("PREFIX_STAGED")
 
 
+
+    @staticmethod
+    def graphics_digest(path):
+        if path.is_symlink(): raise LaunchError("Unexpected graphics DLL symlink: "+str(path))
+        if not path.exists(): return None
+        if not path.is_file(): raise LaunchError("Unexpected graphics DLL file type: "+str(path))
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+
+    def graphics_target(self, relative):
+        # The journal can only address these exact DLLs under system32/syswow64.
+        if not re.fullmatch(r"(system32|syswow64)/(d3d9|dxgi|d3d11|d3d10core|d3d12|d3d12core|metalvulkan)\.dll",relative):
+            raise LaunchError("Invalid graphics backup entry")
+        dest=self.prefix/"drive_c/windows"/relative
+        if not dest.parent.resolve().is_relative_to(self.prefix.resolve()):
+            raise LaunchError("Unexpected graphics DLL parent")
+        return dest
+
+    def restore_graphics(self):
+        journal=self.graphics_journal
+        if not journal.exists() and not journal.is_symlink(): return
+        if journal.is_symlink() or not journal.is_dir():
+            raise LaunchError("Unexpected graphics backup directory")
+        manifest=journal/"manifest.json"
+        if manifest.is_symlink() or not manifest.is_file():
+            raise LaunchError("Incomplete graphics backup; originals retained")
+        records=json.loads(manifest.read_text())
+        if not isinstance(records,list) or len(records)>14:
+            raise LaunchError("Invalid graphics backup manifest")
+        # Validate everything before modifying a single DLL. A change by another
+        # installer/Winetricks is not ours to overwrite.
+        actions=[]
+        seen=set()
+        for rec in records:
+            relative=rec["path"]
+            if relative in seen: raise LaunchError("Duplicate graphics backup entry")
+            seen.add(relative)
+            dest=self.graphics_target(relative)
+            original=rec["original"]
+            installed=rec["installed"]
+            backup=journal/relative
+            if original is not None and self.graphics_digest(backup)!=original:
+                raise LaunchError("Graphics backup checksum mismatch: "+relative)
+            current=self.graphics_digest(dest)
+            if current not in (original,installed):
+                raise LaunchError("Graphics DLL changed externally; backup retained: "+relative)
+            if current!=original: actions.append((dest,backup,rec))
+        for dest,backup,rec in actions:
+            if rec["original"] is None: dest.unlink()
+            else:
+                atomic_copy(backup,dest)
+                os.chmod(dest,rec["mode"])
+        shutil.rmtree(journal)
+        self.mark("GRAPHICS_ORIGINALS_RESTORED")
+
+    def stage_metalvulkan(self, backend):
+        overlay=self.runtime/"lib/renderers/metalvulkan"
+        unix=self.runtime/"lib/wine/x86_64-unix"
+        module=unix/"metalvulkan.so"
+        manifest=unix/"metalvulkan/MoltenVK_icd.json"
+        mvk=unix/"metalvulkan/libMoltenVK.dylib"
+        if not all(p.is_file() for p in (module,manifest,mvk)):
+            raise LaunchError("MetalVulkan is missing; install the graphics-enabled app update",66)
+        pairs=[]
+        names=["d3d9","dxgi","d3d11","d3d10core"]
+        for arch,folder in (("x86_64-windows","system32"),("i386-windows","syswow64")):
+            selected=list(names)
+            if backend=="vkd3d" and folder=="system32":
+                selected+=["d3d12","d3d12core"]
+            for name in selected:
+                pairs.append((overlay/arch/(name+".dll"),folder+"/"+name+".dll"))
+            pairs.append((self.runtime/"lib/wine"/arch/"metalvulkan.dll",folder+"/metalvulkan.dll"))
+        for source,relative in pairs:
+            if not source.is_file(): raise LaunchError("Graphics component missing: "+str(source),66)
+            self.graphics_target(relative)
+        if self.graphics_journal.exists(): raise LaunchError("Previous graphics backup needs recovery")
+        # Persist an entire rollback plan before publishing any replacements.
+        # A forced termination leaves the journal for recovery on next launch.
+        stage=Path(tempfile.mkdtemp(prefix=".renderer-backup-",dir=self.data))
+        try:
+            records=[]
+            for src,relative in pairs:
+                dest=self.graphics_target(relative)
+                original=self.graphics_digest(dest)
+                backup=stage/relative
+                mode=0o644
+                if original is not None:
+                    backup.parent.mkdir(parents=True,exist_ok=True)
+                    shutil.copy2(dest,backup)
+                    mode=dest.stat().st_mode & 0o777
+                    if self.graphics_digest(backup)!=original:
+                        raise LaunchError("Graphics backup verification failed")
+                records.append({"path":relative,"original":original,"installed":self.graphics_digest(src),"mode":mode})
+            atomic_text(stage/"manifest.json",json.dumps(records))
+            os.replace(stage,self.graphics_journal)
+        finally:
+            if stage.exists(): shutil.rmtree(stage)
+        for src,relative in pairs: atomic_copy(src,self.graphics_target(relative))
+        overrides="d3d9,dxgi,d3d11,d3d10core=n;metalvulkan=b"
+        if backend=="vkd3d": overrides+=";d3d12,d3d12core=n"
+        self.env["WINEDLLOVERRIDES"] += ";"+overrides
+        # WineCX's Vulkan entry point uses CX_LIBVULKAN only when wined3d
+        # is selected internally; the native DLL overrides provide D3D.
+        self.env.update(CX_ACTIVE_GRAPHICS_BACKEND="wined3d",
+                        CX_LIBVULKAN=str(module), VK_DRIVER_FILES=str(manifest),
+                        VK_ICD_FILENAMES=str(manifest), METALVULKAN_DEBUG="1",
+                        METALSHARP_MSC="0", MVK_CONFIG_ENABLE_EXPERIMENTAL_RAY_TRACING="0")
+        self.env.pop("VK_ADD_DRIVER_FILES",None)
+        cache=self.data/"graphics-cache"
+        cache.mkdir(exist_ok=True)
+        if cache.is_symlink(): raise LaunchError("Unexpected graphics cache symlink")
+        self.env.setdefault("DXVK_LOG_PATH",str(cache))
+        self.env.setdefault("DXVK_SHADER_CACHE_PATH",str(cache))
+        self.env.setdefault("VKD3D_SHADER_CACHE_PATH",str(cache))
+        self.mark("METALVULKAN=v14.1")
+
     def configure_graphics(self):
         # macOS Steam passes launch options as trailing arguments. Only
         # consume this one namespaced setting; never evaluate shell text.
@@ -295,11 +417,12 @@ class Runner:
             else:
                 remaining.append(arg)
         self.args = remaining
-        if requested not in ("auto", "dxmt", "wined3d"):
-            raise LaunchError("Invalid STEAMPLAY_INTEL_GRAPHICS (use auto, dxmt or wined3d)", 64)
+        if requested not in ("auto", "dxmt", "dxvk", "vkd3d", "wined3d"):
+            raise LaunchError("Invalid STEAMPLAY_INTEL_GRAPHICS (use auto, dxmt, dxvk, vkd3d or wined3d)", 64)
         # First experimental rollout: ULTRAKILL has a known D3D11 renderer.
         # All other apps keep the tested baseline unless explicitly opted in.
-        backend = ("dxmt" if self.appid == "1229490" else "wined3d") if requested == "auto" else requested
+        defaults={"1229490":"dxmt","220":"dxvk","1962700":"vkd3d"}
+        backend=defaults.get(self.appid,"wined3d") if requested=="auto" else requested
         if backend == "dxmt":
             overlay = self.runtime / "lib/renderers/dxmt"
             required = [overlay / arch / name for arch in ("x86_64-windows","i386-windows")
@@ -322,7 +445,10 @@ class Runner:
                     elif dst.is_symlink() or not dst.is_file():
                         raise LaunchError("Unexpected winemetal prefix file")
                 self.env["WINEDLLPATH_PREPEND"] = str(overlay)
-        self.env["CX_ACTIVE_GRAPHICS_BACKEND"] = backend
+        if backend in ("dxvk","vkd3d"):
+            self.stage_metalvulkan(backend)
+        else:
+            self.env["CX_ACTIVE_GRAPHICS_BACKEND"] = backend
         self.mark("GRAPHICS_BACKEND=" + backend)
 
     def run(self):
@@ -384,6 +510,8 @@ class Runner:
                         try: subprocess.run([str(self.server), "-k"], env=self.maintenance, stdout=self.log, stderr=self.log, timeout=15)
                         except (OSError, subprocess.TimeoutExpired): pass
                         self.mark("GAME_CANCEL_CLEANUP")
+                    # No registry changes or permanently installed native D3D DLLs.
+                    self.restore_graphics()
 
 def main():
     verb, args = (sys.argv[1], sys.argv[2:]) if len(sys.argv)>1 else ("", [])
