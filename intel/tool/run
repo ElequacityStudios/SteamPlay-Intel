@@ -419,7 +419,11 @@ class Runner:
             self.env["METALVULKAN"]="0"
             self.env.pop("VK_LOADER_DRIVERS_SELECT",None)
             self.env.pop("VK_LOADER_DRIVERS_DISABLE",None)
-            self.env.setdefault("VKD3D_CONFIG","no_descriptor_heap")
+            # The Darwin RADV port can have a small CPU-visible BAR pool and
+            # limited queue support. Keep the prior descriptor workaround;
+            # use regular host memory for uploads and one Vulkan queue.
+            self.env.setdefault("VKD3D_CONFIG","no_descriptor_heap,no_upload_hvv,single_queue,log_memory_budget")
+            self.mark("RADV_MEMORY_PROFILE=host_upload_single_queue")
             self.env.setdefault("VKD3D_DISABLE_EXTENSIONS","VK_EXT_mesh_shader,VK_NV_raw_access_chains")
         cache=self.data/("graphics-cache/radv-test" if native else "graphics-cache/d9vk-test" if backend=="d9vk" else "graphics-cache")
         cache.mkdir(parents=True,exist_ok=True)

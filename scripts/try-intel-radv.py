@@ -137,12 +137,44 @@ def extract(archive,stage,names,temp):
                 shutil.copyfileobj(src,dst)
             if bridge.machine(dest)!=0x8664: raise RuntimeError("Wrong PE architecture: "+name)
 
+def update_runner(runner,target):
+    # Reuse the already verified local renderer. No redownload or probe.
+    if target.is_symlink() or not (target/"source.json").is_file():
+        raise RuntimeError("Existing RADV test not installed.")
+    record=json.loads((target/"source.json").read_text())
+    if record.get("sources")!=[{"url":u,"sha256":s} for u,s,_ in PACKAGES]:
+        raise RuntimeError("Unexpected RADV overlay version.")
+    for _,_,names in PACKAGES:
+        for name in names:
+            dll=target/"x86_64-windows"/name
+            if dll.is_symlink() or bridge.machine(dll)!=0x8664:
+                raise RuntimeError("Invalid RADV DLL: "+name)
+    bridge.validate_runner(bridge.RUNNER)
+    locks=[]
+    try:
+        for e in prefixes.entries():
+            fd=os.open(Path(e["id"])/".steamplay-intel-session.lock",os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW,0o600)
+            locks.append(fd)
+            fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        stopped()
+        history=bridge.SUP/"runner-backups"
+        history.mkdir(parents=True,exist_ok=True)
+        backup=Path(tempfile.mkdtemp(prefix="radv-memory-",dir=history))/"run.py"
+        shutil.copy2(runner,backup)
+        bridge.atomic_copy(bridge.RUNNER,runner,0o644)
+    finally:
+        for fd in locks: os.close(fd)
+    print("INTEL_RADV_MEMORY_PROFILE_INSTALLED")
+
 def main():
-    if sys.argv[1:]: raise RuntimeError("No arguments needed.")
+    if sys.argv[1:] not in ([],["--update-runner"]): raise RuntimeError("Use no arguments or --update-runner.")
     stopped()
     bridge.check_tool()
     runner=bridge.TOOL/"run.py"
     if runner.is_symlink() or not runner.is_file(): raise RuntimeError("Packaged runner not found.")
+    if sys.argv[1:]==["--update-runner"]:
+        update_runner(runner,bridge.RUNTIME/"lib/renderers/radv-test")
+        return
     loader=probe()
     root=bridge.RUNTIME/"lib/renderers"
     target=root/"radv-test"

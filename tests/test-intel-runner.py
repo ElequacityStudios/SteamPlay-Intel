@@ -66,6 +66,7 @@ with open(os.environ["MOCK_EVENTS"],"a") as f:
             assert os.environ["CX_LIBVULKAN"].endswith("mock-vulkan-loader.dylib")
             assert os.environ["VK_DRIVER_FILES"].endswith("radeon_icd.json")
             assert os.environ["METALVULKAN"]=="0"
+            assert set(("no_descriptor_heap","no_upload_hvv","single_queue","log_memory_budget")) <= set(os.environ["VKD3D_CONFIG"].split(","))
             assert "dxgi,d3d12,d3d12core=n" in os.environ["WINEDLLOVERRIDES"]
             assert (prefix/"drive_c/windows/system32/d3d12.dll").read_bytes()==b"native-radv"
             assert (prefix/"drive_c/windows/syswow64/d3d9.dll").read_bytes()==b"wine-original"

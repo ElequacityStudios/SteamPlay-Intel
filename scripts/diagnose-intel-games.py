@@ -49,9 +49,31 @@ def main():
             r"INTEL_BRIDGE_|metalvulkan:|dxvk:|vkd3d:|err:|unhandled|no suitable|feature level|shader model|Vulkan.*(failed|unsupported)|failed.*(device|instance|Vulkan)|loaded.*(d3d9|dxgi|d3d12|metalvulkan)\.dll",line,re.I)],55)
         cache=root/"graphics-cache"
         if cache.is_dir():
-            for path in sorted(cache.glob("*.log"),key=lambda p:p.stat().st_mtime,reverse=True)[:3]:
+            for path in sorted(cache.rglob("*.log"),key=lambda p:p.stat().st_mtime,reverse=True)[:3]:
                 print("---",path.name,"---")
                 relevant=[line for line in tail(path,128*1024).splitlines() if re.search(
                     r"err|warn|fail|feature|device|adapter|Vulkan|driver|DXVK|VKD3D|MoltenVK|extension|unsupported",line,re.I)]
                 show(relevant,22)
+        if appid=="1962700":
+            # Allocation traces are often much noisier than the actionable
+            # errors. Include a small window preceding the last failure.
+            print("--- Vulkan allocation failures ---")
+            failures=[i for i,line in enumerate(lines) if re.search(
+                r"VK_ERROR_OUT_OF|E_OUTOFMEMORY|0x8007000e|out of (?:device|host|video) memory|failed to allocate|memory allocation failed|vkAllocateMemory.*fail|device lost|VK_ERROR_DEVICE_LOST|vkCreate\w+.*fail",line,re.I)]
+            if failures:
+                i=failures[-1]
+                show(lines[max(0,i-18):i+8],26)
+            else: print("No allocation failure in retained runner log.")
+            print("--- Native RADV reported memory heaps ---")
+            info=tail(SUP/"radv-native-vulkaninfo.txt",16*1024*1024)
+            show([line for line in info.splitlines() if re.search(
+                r"^\s*(memoryHeaps\[\d+\]|memoryTypes\[\d+\]|size\s*=|heapIndex\s*=|heapBudget\s*=|heapUsage\s*=|propertyFlags\s*=|MEMORY_PROPERTY_HOST_VISIBLE_BIT|MEMORY_PROPERTY_DEVICE_LOCAL_BIT)",line)],36)
+            print("--- Game log errors ---")
+            logs=list((root/"pfx/drive_c/users").glob("*/AppData/Local/*/Saved/Logs/*.log"))
+            logs=[p for p in logs if p.is_file()]
+            for p in sorted(logs,key=lambda p:p.stat().st_mtime,reverse=True)[:2]:
+                print(p.name)
+                content=tail(p,512*1024)
+                show([line for line in content.splitlines() if re.search(
+                    r"out of video memory|out of memory|D3D12RHI|DXGI_ERROR|E_OUTOFMEMORY|0x8007000e|fatal error|device removed|allocation failed",line,re.I)],22)
 if __name__=="__main__": main()
