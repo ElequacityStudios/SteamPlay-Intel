@@ -58,6 +58,8 @@ clang -arch x86_64 -DNP_STARTUP_SWAP_ONLY intel/startup-handoff.c tests/intel-st
 python3 scripts/test-intel-startup-handoff.py "$work/handoff-fixture"
 clang -arch x86_64 -O2 -Iintel tests/intel-webui-bool-abi.c -o "$work/webui-bool-fixture"
 "$work/webui-bool-fixture"
+clang -arch x86_64 -O2 -Iintel tests/intel-request-string.c -o "$work/request-string-fixture"
+"$work/request-string-fixture"
 echo "Building native SwiftUI installer..."
 app="$work/SteamPlay-Intel.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"

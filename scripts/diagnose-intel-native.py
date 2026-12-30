@@ -117,6 +117,16 @@ if recent(log):
                 print("NATIVE_MAPPING_EVENT", kind, "appid=" + appid,
                       "selected=" + selected if selected is not None else "",
                       "active=" + active_flag if active_flag is not None else "")
+        for line in current:
+            detail = re.search(r"INTEL_LIVE_SPECIFY_APPID_DECODED appid=(\d+)", line)
+            if detail:
+                print("NATIVE_REQUEST_APPID", detail.group(1))
+            detail = re.search(r"INTEL_LIVE_SPECIFY_NAME_DECODED layout=([1-3]) selected=([01])", line)
+            if detail:
+                print("NATIVE_REQUEST_STRING_LAYOUT", detail.group(1), "selected=" + detail.group(2))
+            detail = re.search(r"INTEL_LIVE_SPECIFY_NAME_LAYOUT_INVALID tag=([0-7])", line)
+            if detail:
+                print("NATIVE_REQUEST_STRING_INVALID_TAG", detail.group(1))
         # Exact failure category (no path, address or raw Steam log).
         for line in current:
             if "webui:" in line:

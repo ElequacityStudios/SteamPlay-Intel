@@ -3,6 +3,7 @@
 #include "gate.h"
 #include "backend-mode.h"
 #include "webui.h"
+#include "request-string.h"
 #include "intel-webui-profile.h"
 #include "macho.h"
 #include "log.h"
@@ -86,24 +87,23 @@ static int read_cstring(uintptr_t address, char *out, size_t cap) {
     return 0;
 }
 
-/* Apple's libc++ string ABI is the same shape used by upstream NotProton:
- * 24-byte string, high bit of the final byte is the long representation.
- * Read only the single permitted tool name or empty selection. */
+/* Report a specific failure stage rather than a generic invalid request. */
 static int specify_name(uintptr_t req, char *out, size_t cap) {
     uintptr_t tagged = 0;
-    unsigned char storage[24];
-    if (!safe_read(req + 24, &tagged, sizeof(tagged))) return 0;
-    uintptr_t ptr = tagged & ~(uintptr_t)1;
-    if (!ptr) { out[0] = 0; return 1; }
-    if (!safe_read(ptr, storage, sizeof(storage))) return 0;
-    if (storage[23] & 0x80) {
-        uintptr_t chars = 0;
-        memcpy(&chars, storage, sizeof(chars));
-        return read_cstring(chars, out, cap);
+    int layout = 0;
+    if (!safe_read(req + 24, &tagged, sizeof(tagged))) {
+        NP_ERR("INTEL_LIVE_SPECIFY_NAME_FIELD_UNREADABLE");
+        return 0;
     }
-    size_t len = storage[23];
-    if (len >= sizeof(storage) || len >= cap || storage[len] != 0) return 0;
-    memcpy(out, storage, len + 1);
+    int result = np_decode_request_name(safe_read, tagged, tool_name, &layout);
+    if (!result) {
+        NP_ERR("INTEL_LIVE_SPECIFY_NAME_LAYOUT_INVALID tag=%u", (unsigned)(tagged & 7));
+        return 0;
+    }
+    const char *name = result == NP_NAME_TOOL ? tool_name : "";
+    if (strlen(name) >= cap) return 0;
+    strcpy(out, name);
+    NP_LOG("INTEL_LIVE_SPECIFY_NAME_DECODED layout=%d selected=%d", layout, result == NP_NAME_TOOL);
     return 1;
 }
 
@@ -188,7 +188,12 @@ static int specify_tool(uintptr_t req, uintptr_t resp) {
     (void)resp;
     uint32_t appid = 0;
     char name[256];
-    if (!request_appid(req, 32, 2, &appid) || !specify_name(req, name, sizeof(name))) {
+    if (!request_appid(req, 32, 2, &appid)) {
+        NP_ERR("INTEL_LIVE_SPECIFY_APPID_UNREADABLE");
+        return 2;
+    }
+    NP_LOG("INTEL_LIVE_SPECIFY_APPID_DECODED appid=%u", appid);
+    if (!specify_name(req, name, sizeof(name))) {
         NP_ERR("INTEL_LIVE_SPECIFY_REQUEST_INVALID");
         return 2;
     }
