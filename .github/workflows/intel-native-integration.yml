@@ -3,11 +3,12 @@ on:
   workflow_dispatch:
     inputs:
       operation:
-        description: Install, repair with temporary client-update pin, restore, or inspect
+        description: Repair using upstream-style runtime UI and dual config, install, restore, or inspect
         type: choice
         required: true
-        default: install
+        default: repair-upstream
         options:
+          - repair-upstream
           - install
           - repair-pin-client
           - restore
@@ -18,13 +19,85 @@ jobs:
   native:
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.actor == github.repository_owner
     runs-on: [self-hosted, macOS, X64, intel-macos]
-    timeout-minutes: 10
+    timeout-minutes: 35
     env:
       PATH: /opt/local/bin:/opt/local/sbin:/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/bin
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          submodules: recursive
+      - name: Locate native Intel WebUI backend interfaces
+        if: inputs.operation == 'repair-upstream'
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = x86_64
+          venv="$(mktemp -d "$RUNNER_TEMP/steam-webui.XXXXXX")"
+          trap 'rm -rf "$venv"' EXIT
+          python3 -m venv "$venv"
+          "$venv/bin/python" -m pip install --disable-pip-version-check --only-binary=:all: capstone==5.0.6
+          "$venv/bin/python" scripts/discover-intel-webui.py \
+            --profile notproton/signatures/macos.arm64/1790904859.json \
+            --output build/signature-report/intel-webui.json
+      - uses: actions/upload-artifact@v4
+        if: inputs.operation == 'repair-upstream'
+        with:
+          name: intel-webui-candidates
+          path: build/signature-report/intel-webui.json
+          if-no-files-found: error
+      - name: Verify the audited backend profile
+        if: inputs.operation == 'repair-upstream'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/generate-intel-webui-profile.py build/signature-report/intel-webui.json build/webui/intel-webui-profile.h
+      - name: Build native Intel service transport
+        if: inputs.operation == 'repair-upstream'
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --quiet --no-checkout https://github.com/capstone-engine/capstone.git build/capstone-src
+          git -C build/capstone-src checkout --quiet accf4df62f1fba6f92cae692985d27063552601c
+          cmake -S build/capstone-src -B build/capstone-intel -G Ninja \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_ARCHITECTURES=x86_64 -DBUILD_SHARED_LIBS=OFF \
+            -DCAPSTONE_BUILD_TESTS=OFF -DCAPSTONE_BUILD_CSTOOL=OFF \
+            -DCAPSTONE_ARCHITECTURE_DEFAULT=OFF -DCAPSTONE_X86_SUPPORT=ON
+          cmake --build build/capstone-intel --parallel "$(sysctl -n hw.ncpu)"
+          cap="$(find "$PWD/build/capstone-intel" -name libcapstone.a -type f | head -n 1)"
+          test -n "$cap"
+          git clone --quiet --no-checkout https://github.com/jmpews/Dobby.git build/dobby-intel-source
+          git -C build/dobby-intel-source checkout --quiet 5dfc8546954ce3b3198132ab13fddb89ee92cdd7
+          cmake -S build/dobby-intel-source -B build/dobby-intel -G Ninja \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_ARCHITECTURES=x86_64 -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0
+          cmake --build build/dobby-intel --target dobby_static --parallel "$(sysctl -n hw.ncpu)"
+          lib="$(find "$PWD/build/dobby-intel" -name libdobby.a -type f | head -n 1)"
+          test -n "$lib"
+          # The gate's profile is generated from the same Steam build.
+          python3 scripts/generate-intel-gate-from-webui.py build/signature-report/intel-webui.json build/webui/generated-profile.h
+          clang -arch x86_64 -dynamiclib -Iintel -Ibuild/webui \
+            -Ibuild/capstone-src/include -Ibuild/dobby-intel-source/include \
+            -Inotproton/dylib/core -Inotproton/dylib/util \
+            intel/live.c intel/ui-runtime.c intel/webui.c intel/rtti.c intel/gate.c notproton/dylib/core/macho.c \
+            notproton/dylib/util/log.c notproton/dylib/util/file.c "$cap" "$lib" -lc++ \
+            -Wl,-rpath,@loader_path -o build/webui/libsteamplay-intel-live.dylib
+          /usr/bin/lipo build/webui/libsteamplay-intel-live.dylib -verify_arch x86_64
+          nm -gU build/webui/libsteamplay-intel-live.dylib | grep _np_intel_webui_prepare
+          nm -gU build/webui/libsteamplay-intel-live.dylib | grep _np_webui_register_route
+          echo "INTEL_WEBUI_TRANSPORT_BUILD_OK"
+      - name: Verify read-time patch against previously audited local asset
+        if: inputs.operation == 'repair-upstream'
+        shell: bash
+        run: |
+          set -euo pipefail
+          clang -arch x86_64 -DNP_UI_TRANSFORM_ONLY intel/ui-runtime.c tests/intel-ui-runtime.c -o build/webui/ui-fixture
+          python3 scripts/test-intel-ui-runtime.py build/webui/ui-fixture
+      - name: Select rebuilt backend
+        if: inputs.operation == 'repair-upstream'
+        shell: bash
+        run: echo "STEAMPLAY_INTEL_BACKEND_SOURCE=$PWD/build/webui/libsteamplay-intel-live.dylib" >> "$GITHUB_ENV"
       - name: Manage native Steam installation
         shell: bash
         env:

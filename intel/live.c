@@ -22,6 +22,7 @@
 #include <sys/types.h>
 
 /* Inspect Darwin code signing status; never change kernel policy. */
+extern void np_ui_enable(void);
 extern int csops(pid_t pid, unsigned int ops, void *useraddr, size_t usersize);
 #define NP_CS_HARD 0x00000100u
 #define NP_CS_KILL 0x00000200u
@@ -125,6 +126,7 @@ static void *worker(void *unused) {
     }
     lookup_tool = (lookup_fn)site;
     NP_LOG("INTEL_LIVE_PROFILE_VALIDATED");
+    np_ui_enable();
     uint32_t flags = 0;
     if (csops(getpid(), 0, &flags, sizeof(flags)) != 0) {
         NP_ERR("INTEL_LIVE_CODESIGN_STATUS_UNAVAILABLE errno=%d", errno);
@@ -182,11 +184,14 @@ static void start_trial(void) {
         NP_LOG("INTEL_LIVE_BOOTSTRAP_ONLY");
         return;
     }
-    if (unsetenv("DYLD_INSERT_LIBRARIES") != 0) {
+    const char *runtime_ui = getenv("STEAMPLAY_INTEL_RUNTIME_UI");
+    if (runtime_ui && !strcmp(runtime_ui,"1")) {
+        NP_LOG("INTEL_LIVE_SELECTIVE_CHILD_INSERT");
+    } else if (unsetenv("DYLD_INSERT_LIBRARIES") != 0) {
         NP_ERR("INTEL_LIVE_CHILD_ENV_CLEANUP_FAILED");
         return;
     }
-    NP_LOG("INTEL_LIVE_CHILD_INSERT_REMOVED");
+    else { NP_LOG("INTEL_LIVE_CHILD_INSERT_REMOVED"); }
     pthread_t thread;
     if (!pthread_create(&thread, NULL, worker, NULL)) pthread_detach(thread);
     else NP_ERR("INTEL_LIVE_THREAD_FAILED");

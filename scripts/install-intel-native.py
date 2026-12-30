@@ -23,7 +23,7 @@ SUP = HOME / "Library/Application Support/SteamPlay-Intel"
 STATE = SUP / "native-install"
 BACKUP = STATE / "backup"
 MANIFEST = STATE / "manifest.json"
-SOURCE = SUP / "live-trial/libsteamplay-intel-live.dylib"
+SOURCE = Path(os.environ.get("STEAMPLAY_INTEL_BACKEND_SOURCE", str(SUP / "live-trial/libsteamplay-intel-live.dylib")))
 LIB = STATE / "libsteamplay-intel-live.dylib"
 LOG = SUP / "live-trial/trial.log"
 APP = Path("/Applications/Steam.app")
@@ -33,6 +33,7 @@ PLIST = APP / "Contents/Info.plist"
 BOOT = APP / "Contents/MacOS/steam_osx"
 SEAL = APP / "Contents/_CodeSignature/CodeResources"
 CFG = STEAM / "steam.cfg"
+INNER_CFG = ACTIVE.parent / "steam.cfg"
 UI = ACTIVE.parent / "steamui/chunk~5ad53110ba.js"
 UI_STATE = SUP / "ui-visibility-trial"
 LSREGISTER = Path("/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister")
@@ -197,20 +198,19 @@ def ui_repair_bytes():
         raise RuntimeError("Recreated UI differs from the previously tested patch.")
     return patched
 
-def staged_config():
-    # Upstream NotProton uses InhibitUpdateOnLaunch. InhibitAll is additionally
-    # needed for this trial because Steam is repairing its existing files.
-    # Preserve unrelated settings; the original config is in the transaction.
-    original = CFG.read_bytes() if sha(CFG) is not None else b""
+def staged_config(path):
+    # Match NotProton UpdateBlock.swift: both outer and inner configuration.
+    # Preserve unrelated settings; remove the previous experimental InhibitAll.
+    original = path.read_bytes() if sha(path) is not None else b""
     keys = {b"bootstrapperinhibitupdateonlaunch", b"bootstrapperinhibitall"}
     lines = [line for line in original.splitlines(keepends=True)
              if line.split(b"=", 1)[0].strip().lower() not in keys]
     raw = b"".join(lines)
     if raw and not raw.endswith(b"\n"):
         raw += b"\n"
-    return raw + b"BootStrapperInhibitUpdateOnLaunch=enable\nBootStrapperInhibitAll=enable\n"
+    return raw + b"BootStrapperInhibitUpdateOnLaunch=enable\n"
 
-def repair():
+def repair(runtime_ui=False):
     stopped()
     verify_current_profile()
     ui_repair_bytes()
@@ -218,9 +218,9 @@ def repair():
         restore(archive_changed=True)
     elif STATE.exists():
         raise RuntimeError("Incomplete native-install state; backups preserved.")
-    install(pin=True)
+    install(pin=True, runtime_ui=runtime_ui)
 
-def install(pin=False):
+def install(pin=False, runtime_ui=False):
     stopped()
     if pin:
         verify_current_profile()
@@ -254,6 +254,8 @@ def install(pin=False):
         "STEAM_EXTRA_COMPAT_TOOLS_PATHS": str(STEAM / "compatibilitytools.d"),
     })
     env.pop("STEAMPLAY_INTEL_PROBE_ONLY", None)
+    if runtime_ui:
+        env["STEAMPLAY_INTEL_RUNTIME_UI"] = "1"
     metadata["LSEnvironment"] = env
 
     SUP.mkdir(parents=True, exist_ok=True)
@@ -282,14 +284,23 @@ def install(pin=False):
         changes = [(PLIST, staged_plist), (BOOT, staged_boot),
                    (SEAL, staged_seal), (ACTIVE, client)]
         if pin:
-            cfg = tmp / "steam.cfg"
-            cfg.write_bytes(staged_config())
-            if CFG.is_file():
-                os.chmod(cfg, stat.S_IMODE(CFG.stat().st_mode))
-            # Write the client-update setting before installing the patched
-            # executable/UI; both are included in rollback and restoration.
-            changes.insert(0, (CFG, cfg))
-            if ui_bytes is not None:
+            for i, target in enumerate((CFG, INNER_CFG)):
+                cfg = tmp / ("steam.cfg.%d" % i)
+                cfg.write_bytes(staged_config(target))
+                if target.is_file():
+                    os.chmod(cfg, stat.S_IMODE(target.stat().st_mode))
+                changes.insert(i, (target, cfg))
+            if runtime_ui:
+                # Restore Valve's original JS if the old disk trial is present.
+                # Never write transformed bytes to Steam's UI again.
+                if ui_bytes is None:
+                    records = json.loads((UI_STATE / "manifest.json").read_text())
+                    item = next(x for x in records if Path(x["path"]) == UI)
+                    original_ui = UI_STATE / item["backup"]
+                    if sha(original_ui) != item["original_sha"]:
+                        raise RuntimeError("UI original backup mismatch.")
+                    changes.append((UI, original_ui))
+            elif ui_bytes is not None:
                 staged_ui = tmp / UI.name
                 staged_ui.write_bytes(ui_bytes)
                 os.chmod(staged_ui, stat.S_IMODE(UI.stat().st_mode))
@@ -350,24 +361,33 @@ def install(pin=False):
         if pin:
             print("INTEL_NATIVE_CLIENT_UPDATE_PIN_ACTIVE")
             print("Steam client updates temporarily inhibited; restore to resume normal updates.")
-            print("Compatibility UI asset verified.")
+            print("INTEL_NATIVE_DUAL_CONFIG_PIN_OK")
+            print("Compatibility UI asset verified; read-time mode:", runtime_ui)
         else:
             print("Steam updates remain enabled and may replace modified files.")
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("operation", choices=("install", "repair-pin-client", "restore", "status"))
+    parser.add_argument("operation", choices=("install", "repair-pin-client", "repair-upstream", "restore", "status"))
     args = parser.parse_args()
     if args.operation == "install":
         install()
     elif args.operation == "repair-pin-client":
         repair()
+    elif args.operation == "repair-upstream":
+        repair(runtime_ui=True)
     elif args.operation == "restore":
         restore()
     else:
         if not MANIFEST.is_file():
             print("INTEL_NATIVE_NOT_INSTALLED")
             return
+        for config in (CFG, INNER_CFG):
+            enabled = config.is_file() and any(line.strip() == "BootStrapperInhibitUpdateOnLaunch=enable" for line in config.read_text(errors="replace").splitlines())
+            print("INTEL_NATIVE_UPDATE_CONFIG", "outer" if config == CFG else "inner", "enabled" if enabled else "absent")
+        for directory in (BOOT.parent, ACTIVE.parent):
+            for marker in (".crash", ".forceupdate"):
+                print("INTEL_NATIVE_RELAUNCH_MARKER", "outer" if directory == BOOT.parent else "inner", marker, (directory / marker).exists())
         for item in json.loads(MANIFEST.read_text()):
             current = sha(Path(item["path"]))
             status = "patched" if current == item["patched"] else "original" if current == item["original"] else "changed"

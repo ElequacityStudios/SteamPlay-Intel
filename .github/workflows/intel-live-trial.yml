@@ -78,7 +78,7 @@ jobs:
           clang -arch x86_64 -dynamiclib -Iintel -Ibuild/webui \
             -Ibuild/capstone-src/include -Ibuild/dobby-intel-source/include \
             -Inotproton/dylib/core -Inotproton/dylib/util \
-            intel/live.c intel/webui.c intel/rtti.c intel/gate.c notproton/dylib/core/macho.c \
+            intel/live.c intel/ui-runtime.c intel/webui.c intel/rtti.c intel/gate.c notproton/dylib/core/macho.c \
             notproton/dylib/util/log.c notproton/dylib/util/file.c "$cap" "$lib" -lc++ \
             -Wl,-rpath,@loader_path -o build/webui/libsteamplay-intel-live.dylib
           /usr/bin/lipo build/webui/libsteamplay-intel-live.dylib -verify_arch x86_64
