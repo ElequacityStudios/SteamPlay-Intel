@@ -256,6 +256,8 @@ def install(pin=False, runtime_ui=False):
     env.pop("STEAMPLAY_INTEL_PROBE_ONLY", None)
     if runtime_ui:
         env["STEAMPLAY_INTEL_RUNTIME_UI"] = "1"
+        env["STEAMPLAY_INTEL_STARTUP_HANDOFF"] = "1"
+        env["STEAMPLAY_INTEL_STATE_DIR"] = str(STATE)
     metadata["LSEnvironment"] = env
 
     SUP.mkdir(parents=True, exist_ok=True)
@@ -341,15 +343,23 @@ def install(pin=False, runtime_ui=False):
                              "original": original, "patched": sha(new)})
             save_manifest(info)
             atomic_copy(library, LIB)
+            if runtime_ui:
+                active_record = next(item for item in info if item["path"] == str(ACTIVE))
+                atomic_copy(BACKUP / active_record["backup"], STATE / "steam_osx.original")
+                atomic_copy(client, STATE / "steam_osx.signed")
+                (STATE / "client-handoff.txt").write_text(active_record["original"] + "\n" + active_record["patched"] + "\n")
             stopped()
             if any(sha(Path(item["path"])) != item["original"] for item in info):
                 raise RuntimeError("Steam files changed while staging.")
             for target, new in changes:
+                # Leave Valve's client on disk until native bootstrap handoff.
+                if runtime_ui and target == ACTIVE:
+                    continue
                 atomic_copy(new, target)
             run("/usr/bin/codesign", "--verify", "--strict", APP)
             # Verify active executable bytes by exact checksum rather than
             # recursing through Steam's nonstandard, unsigned cached web assets.
-            if sha(ACTIVE) != next(item["patched"] for item in info if item["path"] == str(ACTIVE)):
+            if sha(ACTIVE) != next(item["original" if runtime_ui else "patched"] for item in info if item["path"] == str(ACTIVE)):
                 raise RuntimeError("Active client verification failed.")
         except Exception:
             if MANIFEST.is_file():
@@ -363,6 +373,8 @@ def install(pin=False, runtime_ui=False):
             print("Steam client updates temporarily inhibited; restore to resume normal updates.")
             print("INTEL_NATIVE_DUAL_CONFIG_PIN_OK")
             print("Compatibility UI asset verified; read-time mode:", runtime_ui)
+            if runtime_ui:
+                print("INTEL_NATIVE_STARTUP_HANDOFF_PREPARED")
         else:
             print("Steam updates remain enabled and may replace modified files.")
 

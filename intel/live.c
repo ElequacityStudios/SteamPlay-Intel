@@ -23,6 +23,7 @@
 
 /* Inspect Darwin code signing status; never change kernel policy. */
 extern void np_ui_enable(void);
+extern void np_startup_restore(const char *);
 extern int csops(pid_t pid, unsigned int ops, void *useraddr, size_t usersize);
 #define NP_CS_HARD 0x00000100u
 #define NP_CS_KILL 0x00000200u
@@ -184,6 +185,9 @@ static void start_trial(void) {
         NP_LOG("INTEL_LIVE_BOOTSTRAP_ONLY");
         return;
     }
+    /* The signed image has been mapped by exec; restore original file bytes
+       before Steam verifies its installation. Runtime signing guard remains. */
+    np_startup_restore(expected);
     const char *runtime_ui = getenv("STEAMPLAY_INTEL_RUNTIME_UI");
     if (runtime_ui && !strcmp(runtime_ui,"1")) {
         NP_LOG("INTEL_LIVE_SELECTIVE_CHILD_INSERT");

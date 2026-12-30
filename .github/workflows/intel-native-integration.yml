@@ -80,7 +80,7 @@ jobs:
           clang -arch x86_64 -dynamiclib -Iintel -Ibuild/webui \
             -Ibuild/capstone-src/include -Ibuild/dobby-intel-source/include \
             -Inotproton/dylib/core -Inotproton/dylib/util \
-            intel/live.c intel/ui-runtime.c intel/webui.c intel/rtti.c intel/gate.c notproton/dylib/core/macho.c \
+            intel/live.c intel/ui-runtime.c intel/startup-handoff.c intel/webui.c intel/rtti.c intel/gate.c notproton/dylib/core/macho.c \
             notproton/dylib/util/log.c notproton/dylib/util/file.c "$cap" "$lib" -lc++ \
             -Wl,-rpath,@loader_path -o build/webui/libsteamplay-intel-live.dylib
           /usr/bin/lipo build/webui/libsteamplay-intel-live.dylib -verify_arch x86_64
@@ -94,6 +94,13 @@ jobs:
           set -euo pipefail
           clang -arch x86_64 -DNP_UI_TRANSFORM_ONLY intel/ui-runtime.c tests/intel-ui-runtime.c -o build/webui/ui-fixture
           python3 scripts/test-intel-ui-runtime.py build/webui/ui-fixture
+      - name: Verify checked startup handoff on temporary fixture files
+        if: inputs.operation == 'repair-upstream'
+        shell: bash
+        run: |
+          set -euo pipefail
+          clang -arch x86_64 -DNP_STARTUP_SWAP_ONLY intel/startup-handoff.c tests/intel-startup-handoff.c -o build/webui/handoff-fixture
+          python3 scripts/test-intel-startup-handoff.py build/webui/handoff-fixture
       - name: Select rebuilt backend
         if: inputs.operation == 'repair-upstream'
         shell: bash

@@ -204,24 +204,45 @@ static int clean_env(const char *path,char *const envp[],char ***out) {
     *out=clean;
     return 0;
 }
+extern int np_startup_before_exec(const char *);
+extern void np_startup_restore(const char *);
 static int hook_execve(const char *path,char *const argv[],char *const envp[]) {
     char **clean=NULL;int rc=clean_env(path,envp,&clean);
     if(rc) {errno=rc;return -1;}
+    int swapped=np_startup_before_exec(path);
     rc=execve(path,argv,clean?clean:envp);
-    int e=errno;free(clean);errno=e;return rc;
+    int e=errno;if(swapped)np_startup_restore(path);free(clean);errno=e;return rc;
 }
 static int hook_spawn(pid_t *pid,const char *path,const posix_spawn_file_actions_t *fa,
                       const posix_spawnattr_t *attr,char *const argv[],char *const envp[]) {
     char **clean=NULL;int rc=clean_env(path,envp,&clean);
     if(rc) return rc;
-    rc=posix_spawn(pid,path,fa,attr,argv,clean?clean:envp);free(clean);return rc;
+    int swapped=np_startup_before_exec(path);
+    rc=posix_spawn(pid,path,fa,attr,argv,clean?clean:envp);
+    if(rc && swapped)np_startup_restore(path);free(clean);return rc;
 }
 static int hook_spawnp(pid_t *pid,const char *path,const posix_spawn_file_actions_t *fa,
                        const posix_spawnattr_t *attr,char *const argv[],char *const envp[]) {
     char **clean=NULL;int rc=clean_env(path,envp,&clean);
     if(rc) return rc;
-    rc=posix_spawnp(pid,path,fa,attr,argv,clean?clean:envp);free(clean);return rc;
+    int swapped=np_startup_before_exec(path);
+    rc=posix_spawnp(pid,path,fa,attr,argv,clean?clean:envp);
+    if(rc && swapped)np_startup_restore(path);free(clean);return rc;
 }
+static int hook_execv(const char *path,char *const argv[]) {
+    int swapped=np_startup_before_exec(path);
+    int rc=execv(path,argv);int e=errno;
+    if(swapped)np_startup_restore(path);
+    errno=e;return rc;
+}
+static int hook_execvp(const char *path,char *const argv[]) {
+    int swapped=np_startup_before_exec(path);
+    int rc=execvp(path,argv);int e=errno;
+    if(swapped)np_startup_restore(path);
+    errno=e;return rc;
+}
+INTERPOSE(hook_execv,execv);
+INTERPOSE(hook_execvp,execvp);
 INTERPOSE(hook_open,open);
 INTERPOSE(hook_openat,openat);
 INTERPOSE(hook_fopen,fopen);
