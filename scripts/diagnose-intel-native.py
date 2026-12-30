@@ -193,3 +193,32 @@ for p in logs:
             print("NATIVE_BOOTSTRAP_VERSIONS", *versions.groups())
 if not seen:
     print("NATIVE_BOOTSTRAP_LOG_NOT_FOUND")
+
+# Report bounded bridge status without printing full Wine logs or user data.
+tool = steam / "compatibilitytools.d/steamplay-intel-proton"
+runner = tool / "run"
+if runner.is_file():
+    print("NATIVE_RUNNER_STEAMWORKS_ENABLED", "INTEL_BRIDGE_SHIM_LAUNCH" in runner.read_text(errors="replace"))
+for rel in ("steam.exe", "steamclient.dll", "steamclient64.dll", "tier0_s64.dll", "vstdlib_s64.dll", "legacycompat/Steam.dll"):
+    print("NATIVE_BRIDGE_FILE", rel, (tool / "bridge" / rel).is_file())
+root = steam / "steamapps/compatdata"
+logs = sorted(root.glob("*/steamplay-intel-run.log"), key=lambda p:p.stat().st_mtime, reverse=True) if root.is_dir() else []
+for path in logs[:3]:
+    if not path.parent.name.isdigit(): continue
+    with path.open("rb") as f:
+        f.seek(max(0, path.stat().st_size - 512*1024))
+        data = f.read().decode(errors="replace")
+    print("NATIVE_GAME_BRIDGE_LOG", path.parent.name)
+    for line in data.splitlines():
+        if re.fullmatch(r"INTEL_BRIDGE_[A-Z_]+(?:=\d+| [A-Za-z0-9_./-]+)?", line):
+            print("NATIVE_GAME_BRIDGE_EVENT", line)
+    for label, pattern in (
+        ("shim-init-failed", r"steam_client_init failed|steam_client_init: no"),
+        ("host-client-load-failed", r"unable to load native steamclient library"),
+        ("missing-interface", r"unknown interface|missing interface|failed to create interface"),
+        ("goldsrc-auth-failed", r"authentication interface"),
+        ("dll-load-failed", r"err:module:import_dll"),
+        ("unhandled-exception", r"Unhandled exception|unhandled page fault"),
+        ("host-client-loaded", r"Loaded host steamclient"),
+    ):
+        if re.search(pattern,data,re.I): print("NATIVE_GAME_BRIDGE_RESULT", label)

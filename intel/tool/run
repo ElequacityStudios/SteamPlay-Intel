@@ -1,17 +1,16 @@
 #!/bin/bash
-# Minimal Intel compatibility launcher. No modification of native Steam or existing
-# prefixes outside the explicit STEAM_COMPAT_DATA_PATH supplied for this launch.
+# SteamPlay-Intel native Steamworks bridge. Based on NotProton's compat_run.sh
+# at df2f23a71bd42151e9aec923b1a01e50efcb8505 (GPL-3.0).
 set -euo pipefail
 TOOL="$(cd "$(dirname "$0")" && pwd -P)"
 RUNTIME="$TOOL/runtime"
 WINE="$RUNTIME/bin/wine"
 SERVER="$RUNTIME/bin/wineserver"
+BRIDGE="$TOOL/bridge"
 verb="${1:-}"
 if [ "$#" -gt 0 ]; then shift; fi
 case "$verb" in
-    getcompatpath)
-        printf '%s\n' "${STEAM_COMPAT_DATA_PATH:?missing Steam compatibility data path}"
-        exit 0 ;;
+    getcompatpath) printf '%s\n' "${STEAM_COMPAT_DATA_PATH:?missing Steam compatibility data path}"; exit 0 ;;
     run|waitforexitandrun) ;;
     *) echo "Unsupported compatibility verb: $verb" >&2; exit 64 ;;
 esac
@@ -19,28 +18,60 @@ test -x "$WINE"
 test -x "$SERVER"
 test "$#" -gt 0
 : "${STEAM_COMPAT_DATA_PATH:?missing Steam compatibility data path}"
-case "$STEAM_COMPAT_DATA_PATH" in /*) ;; *) echo "Expected absolute compatibility data path" >&2; exit 64;; esac
+case "$STEAM_COMPAT_DATA_PATH" in /*) ;; *) exit 64;; esac
 export WINEPREFIX="$STEAM_COMPAT_DATA_PATH/pfx"
-export WINEARCH=win64
-export WINELOADER="$WINE"
-export WINESERVER="$SERVER"
+export WINEARCH=win64 WINELOADER="$WINE" WINESERVER="$SERVER"
 export PATH="$RUNTIME/bin:$PATH"
-export CX_ACTIVE_GRAPHICS_BACKEND=wined3d
+export CX_ACTIVE_GRAPHICS_BACKEND="${CX_ACTIVE_GRAPHICS_BACKEND:-wined3d}"
 export WINEMSYNC="${WINEMSYNC:-0}"
-export WINEDEBUG="${WINEDEBUG:-err+all,fixme-all}"
+export WINEDEBUG="${WINEDEBUG:-err+all,fixme-all,+steamclient}"
 mkdir -p "$STEAM_COMPAT_DATA_PATH"
-# Refuse to take over an existing prefix created by another compatibility tool.
 marker="$STEAM_COMPAT_DATA_PATH/.steamplay-intel"
 if [ -e "$WINEPREFIX" ] && [ ! -f "$marker" ]; then
-    echo "Refusing to modify existing unmarked prefix: $WINEPREFIX" >&2
-    exit 65
+    echo "Refusing to modify existing unmarked prefix: $WINEPREFIX" >&2; exit 65
 fi
-if [ ! -f "$marker" ]; then
-    printf '%s\n' 'steamplay-intel-v1' > "$marker"
+if [ ! -f "$marker" ]; then printf '%s\n' steamplay-intel-v1 > "$marker"; fi
+log="$STEAM_COMPAT_DATA_PATH/steamplay-intel-run.log"
+: > "$log"
+exec >> "$log" 2>&1
+echo "INTEL_BRIDGE_LAUNCH_BEGIN"
+appid="${STEAM_COMPAT_APP_ID:-${SteamAppId:-$(basename "$STEAM_COMPAT_DATA_PATH")}}"
+case "$appid" in ''|0|*[!0-9]*) echo "INTEL_BRIDGE_INVALID_APPID"; exit 65;; esac
+export SteamAppId="${SteamAppId:-$appid}" SteamGameId="${SteamGameId:-$appid}"
+export STEAM_COMPAT_APP_ID="$appid"
+echo "INTEL_BRIDGE_APPID=$appid"
+native="$HOME/Library/Application Support/Steam/Steam.AppBundle/Steam/Contents/MacOS"
+if [ ! -f "${STEAM_COMPAT_CLIENT_INSTALL_PATH:-}/steamclient.dylib" ]; then
+    export STEAM_COMPAT_CLIENT_INSTALL_PATH="$native"
 fi
-# Do not install Windows Steam. The native Steam bridge is a separate integration
-# milestone; until it is validated, the launcher executes the given Windows PE.
-if [ "$verb" = waitforexitandrun ] && [ -d "$WINEPREFIX" ]; then
-    "$SERVER" -w
-fi
-exec "$WINE" "$@"
+test -f "$STEAM_COMPAT_CLIENT_INSTALL_PATH/steamclient.dylib"
+for f in steam.exe steamclient.dll steamclient64.dll tier0_s64.dll vstdlib_s64.dll legacycompat/Steam.dll; do
+    test -s "$BRIDGE/$f" || { echo "INTEL_BRIDGE_MISSING $f"; exit 66; }
+done
+if [ "$verb" = waitforexitandrun ] && [ -d "$WINEPREFIX" ]; then "$SERVER" -w; fi
+# Use Wine's real prefix initialization, retaining existing saves.
+"$WINE" wineboot --init
+prefix_steam="$WINEPREFIX/drive_c/Program Files (x86)/Steam"
+wow="$WINEPREFIX/drive_c/windows/syswow64"
+mkdir -p "$prefix_steam"
+test -d "$wow"
+for f in steam.exe steamclient.dll steamclient64.dll tier0_s64.dll vstdlib_s64.dll; do
+    cp -f "$BRIDGE/$f" "$prefix_steam/$f"
+done
+cp -f "$RUNTIME/lib/wine/x86_64-windows/lsteamclient.dll" "$prefix_steam/lsteamclient.dll"
+cp -f "$RUNTIME/lib/wine/x86_64-unix/lsteamclient.so" "$prefix_steam/lsteamclient.so"
+cp -f "$RUNTIME/lib/wine/i386-windows/lsteamclient.dll" "$wow/lsteamclient.dll"
+cp -f "$BRIDGE/legacycompat/Steam.dll" "$wow/Steam.dll"
+export WINEDLLPATH="$prefix_steam:$RUNTIME/lib/wine/x86_64-windows:$RUNTIME/lib/wine/x86_64-unix"
+export WINEDLLOVERRIDES="steamclient=n;steamclient64=n;lsteamclient=b;Steam=n${WINEDLLOVERRIDES:+;$WINEDLLOVERRIDES}"
+echo "INTEL_BRIDGE_PREFIX_STAGED"
+# The shim establishes Steam IPC, native interface and registry state before
+# launching the game. It is not the Windows Steam client.
+shim='C:\Program Files (x86)\Steam\steam.exe'
+echo "INTEL_BRIDGE_SHIM_LAUNCH"
+status=0
+"$WINE" "$shim" "$@" || status=$?
+echo "INTEL_BRIDGE_GAME_EXIT=$status"
+# Shut down only this owned game prefix, not any other Wine session.
+"$SERVER" -k || true
+exit "$status"

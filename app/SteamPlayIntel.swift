@@ -67,7 +67,7 @@ final class InstallerModel: ObservableObject {
         message = operation == "status" ? "Checking Steam…" : operation == "restore" ? "Restoring original Steam files…" : "Installing experimental Intel integration…"
         Task {
             let result = await Task.detached(priority: .userInitiated) {
-                operation == "status" ? LocalInstaller.status() : LocalInstaller.invoke("install-intel-native.py", [operation])
+                operation == "status" ? LocalInstaller.status() : operation == "update-bridge" ? LocalInstaller.invoke("install-intel-bridge.py") : LocalInstaller.invoke("install-intel-native.py", [operation])
             }.value
             let status = operation == "status" ? result : await Task.detached(priority: .userInitiated) {
                 LocalInstaller.status()
@@ -86,6 +86,8 @@ final class InstallerModel: ObservableObject {
             hasError = result.code != 0
             if hasError {
                 message = "Operation failed. See local diagnostics."
+            } else if operation == "update-bridge" {
+                message = "Steamworks bridge installed. Launch your game normally."
             } else if operation == "restore" {
                 message = "Original Steam files restored."
             } else if installed && !backendMatches {
@@ -189,6 +191,12 @@ struct ContentView: View {
                     if model.backendEnabled { model.perform("ui-only") }
                     else { backendConfirm = true }
                 }.disabled(model.busy || !model.installed || model.steamRunning || !model.backendMatches)
+            }
+            HStack {
+                Text("Wine game runner").font(.caption).foregroundStyle(.secondary)
+                Spacer()
+                Button("Install / Update Steamworks bridge") { model.perform("update-bridge") }
+                    .disabled(model.busy || !model.installed || model.steamRunning)
             }
             DisclosureGroup("Local diagnostics", isExpanded: $showDetails) {
                 VStack(alignment: .trailing, spacing: 8) {

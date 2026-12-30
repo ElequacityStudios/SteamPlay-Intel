@@ -64,10 +64,12 @@ echo "Building native SwiftUI installer..."
 app="$work/SteamPlay-Intel.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp app/Info.plist "$app/Contents/Info.plist"
-for script in install-intel-native.py diagnose-intel-native.py inspect-intel-live-trial.py; do
+for script in install-intel-native.py diagnose-intel-native.py inspect-intel-live-trial.py install-intel-bridge.py; do
     python3 -m py_compile "scripts/$script"
     cp "scripts/$script" "$app/Contents/Resources/"
 done
+cp intel/tool/run "$app/Contents/Resources/intel-run.sh"
+cp notproton/app/Sources/NotProtonApp/Resources/valve-packages.manifest "$app/Contents/Resources/"
 cp "$work/webui/libsteamplay-intel-live.dylib" "$app/Contents/Resources/"
 /usr/bin/codesign -f -s - "$app/Contents/Resources/libsteamplay-intel-live.dylib"
 /usr/libexec/PlistBuddy -c "Add :SteamPlayIntelBuildRevision string $revision" "$app/Contents/Info.plist"
