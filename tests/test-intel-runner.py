@@ -70,6 +70,9 @@ def check(runner):
         (client/"steamclient.dylib").touch(); evaluator=client/"legacycompat/iscriptevaluator.exe"; evaluator.touch()
         client_alias=root/"Client Alias"; client_alias.symlink_to(client.resolve(),target_is_directory=True)
         data=root/"compatdata/12345"; events=root/"events"; events.touch(); release=root/"release"
+        tracking_log = root/"logs/console_log.txt"
+        tracking_log.parent.mkdir()
+        tracking_log.write_text('Game process added : AppID 12345 "", ProcID 99\n')
         env=dict(os.environ,STEAM_COMPAT_DATA_PATH=str(data),STEAM_COMPAT_CLIENT_INSTALL_PATH=str(client_alias),STEAM_COMPAT_APP_ID="12345",SteamAppId="12345",SteamGameId="12345",MOCK_EVENTS=str(events),MOCK_RELEASE=str(release))
         cmd=[sys.executable,str(tool/"run")]
         def call(*args): return subprocess.run(cmd+list(map(str,args)),env=env,capture_output=True,text=True,timeout=60)
@@ -93,8 +96,19 @@ def check(runner):
                 assert poll.returncode==0 and output.strip()=="progress-output",(output,err)
                 assert setup.poll() is None,(setup.poll(),events.read_text())
             assert "server -k" not in events.read_text()
+            with tracking_log.open("a") as f:
+                f.write('Game process added : AppID 12345 "", ProcID 20522, IP 0.0.0.0:0\n')
+                f.write('Game process added : AppID 99999 "", ProcID 777\n')
             release.touch()
+            until("installer-end")
+            # Longer than the fixed minimum quiet interval: the actual
+            # process removal event, not an arbitrary sleep, releases setup.
+            time.sleep(3.6)
+            assert setup.poll() is None, "Steam still tracks the evaluator but the runner exited"
+            with tracking_log.open("a") as f:
+                f.write('Game process removed: AppID 12345 "", ProcID 20522\n')
             output,err=setup.communicate(timeout=60)
+            assert "INSTALL_TRACKING_CLEAR=1" in (data/"steamplay-intel-run.log").read_text()
             assert setup.returncode==0 and output.strip()=="installer-output",(output,err)
         finally:
             release.touch()
@@ -124,6 +138,7 @@ def check(runner):
             if hold.poll() is None: hold.kill(); hold.wait()
         assert events.read_text().splitlines().count("server -k")==1
         assert call("run",root/"game.exe").returncode==0
+        print("INTEL_RUNNER_NATIVE_PROCESS_RETIREMENT_OK")
         print("INTEL_RUNNER_CONCURRENT_INSTALLERS_OK")
         print("INTEL_RUNNER_PREFIX_REUSE_OK")
         print("INTEL_RUNNER_STDOUT_AND_EXIT_STATUS_OK")

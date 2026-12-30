@@ -12,6 +12,8 @@ Steam's manifest-v2 compatibility tool receives several types of requests. This 
 
 Prefix preparation has a separate kernel lock and a runtime-component stamp. Existing owned prefixes and game saves are preserved. No normal installer, status query or game exit kills the shared wineserver. A canceled game may stop only its own prefix while its exclusive session lock is held.
 
+After the evaluator returns, the runner waits for newly registered processes for that app to be removed from Steam’s console log before returning the real exit status (bounded wait, with a short fallback grace interval). This addresses macOS Steam’s AppError_16 race at the transition from ProcessingInstallScript to CreatingProcess. No native client state is forged or modified.
+
 The native Steam client retains responsibility for generating installer VDFs, selecting redistributables and deciding installation completion. We never forge a successful installer result or silently bypass an installscript. The pinned Valve legacycompat payload is installed into the native client directory by the bridge installer.
 
 The synthetic regression suite (`tests/test-intel-runner.py intel/tool/run`) is required by the bridge installer before replacing the launcher. It tests concurrent queries, prefix reuse, stdout, nonzero installer results, path conversion and cancellation using mock Wine executables. It does not substitute for real macOS game testing.

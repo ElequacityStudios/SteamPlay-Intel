@@ -5,6 +5,7 @@ import contextlib
 import fcntl
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import signal
@@ -85,6 +86,77 @@ def task_type(verb, args):
     if name == "steamservice.exe" and "/legacycompat/" in target:
         return "utility"
     return "game"
+
+class InstallerTracking:
+    """Wait for Steam to retire setup processes before returning to LaunchApp."""
+    def __init__(self, path, appid):
+        self.path = Path(path)
+        self.pattern = re.compile(rb"Game process (added|removed)\s*:\s*AppID\s+" + appid.encode("ascii") + rb"\b[^\r\n]*?\bProcID\s+(\d+)\b", re.I)
+        self.pending = set()
+        self.seen = set()
+        self.identity = None
+        self.offset = 0
+        self.partial = b""
+        try:
+            st = self.path.stat()
+            self.identity = (st.st_dev, st.st_ino)
+            self.offset = st.st_size
+        except OSError:
+            pass
+
+    def poll(self):
+        try:
+            with self.path.open("rb") as f:
+                st = os.fstat(f.fileno())
+                identity = (st.st_dev, st.st_ino)
+                if identity != self.identity or st.st_size < self.offset:
+                    self.offset = 0
+                    self.partial = b""
+                    self.identity = identity
+                # Bounded reads, retaining partial lines across writes.
+                f.seek(self.offset)
+                data = f.read(1024 * 1024)
+                self.offset = f.tell()
+        except OSError:
+            return
+        lines = (self.partial + data).split(b"\n")
+        self.partial = lines.pop()[-8192:]
+        for line in lines:
+            match = self.pattern.search(line)
+            if not match:
+                continue
+            pid = int(match.group(2))
+            if match.group(1).lower() == b"added":
+                self.seen.add(pid)
+                self.pending.add(pid)
+            else:
+                self.pending.discard(pid)
+
+    def finish(self, check_cancel, mark, quiet=3.0, timeout=25.0):
+        # The client may poll process exit asynchronously. Even if its log is
+        # unavailable, allow a short settling interval after the real exit.
+        start = time.monotonic()
+        mark("INSTALL_TRACKING_WAIT")
+        while True:
+            check_cancel()
+            self.poll()
+            elapsed = time.monotonic() - start
+            if not self.pending and elapsed >= quiet:
+                mark("INSTALL_TRACKING_CLEAR=" + str(len(self.seen)))
+                return True
+            if elapsed >= timeout:
+                mark("INSTALL_TRACKING_TIMEOUT=" + str(len(self.pending)))
+                return False
+            time.sleep(0.1)
+
+
+def console_log(client):
+    resolved = client.resolve()
+    for directory in (resolved, *resolved.parents):
+        candidate = directory / "logs/console_log.txt"
+        if candidate.is_file():
+            return candidate
+    return Path.home() / "Library/Application Support/Steam/logs/console_log.txt"
 
 class Runner:
     def __init__(self, verb, args):
@@ -222,9 +294,15 @@ class Runner:
                     return rc
                 if self.kind == "installer":
                     with lock(self.data / ".steamplay-intel-evaluator.lock"):
+                        tracker = InstallerTracking(console_log(self.client), self.appid)
                         self.mark("INSTALLER_BEGIN")
                         rc = self.execute([self.wine, SHIM] + self.args, cwd=self.client)
                         self.mark("INSTALLER_EXIT=" + str(rc))
+                        # macOS Steam can retain the evaluator's native process
+                        # registration for several seconds after it exits. Do
+                        # not signal install completion while that PID remains.
+                        # Preserve the evaluator's real result even on timeout.
+                        tracker.finish(check_cancel, self.mark)
                         return rc
                 if self.kind == "utility":
                     return self.execute([self.wine] + self.args)
