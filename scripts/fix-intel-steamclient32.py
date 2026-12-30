@@ -145,7 +145,7 @@ def atomic_copy(src,dst):
     finally:
         if os.path.exists(name): os.unlink(name)
 
-def probe():
+def probe(report):
     # The installed runner creates and stages an isolated prefix; do not
     # touch Half-Life or any existing game prefix. No auth call is necessary.
     compiler = shutil.which("i686-w64-mingw32-gcc",path=ENV["PATH"])
@@ -158,15 +158,22 @@ def probe():
         env=dict(ENV,STEAM_COMPAT_DATA_PATH=str(data),STEAM_COMPAT_APP_ID="12345",
                  WINESTEAMNOEXEC="0", PROTON_DISABLE_LSTEAMCLIENT="0",
                  WINEDLLOVERRIDES="mscoree,mshtml=",
-                 WINEDEBUG="err+all,fixme-all,+steamclient,+loaddll")
+                 WINEDEBUG="err+all,fixme-all,+steamclient,+loaddll,+module")
         try:
             result = subprocess.run([sys.executable,str(TOOL/"run"),"runinprefix",str(exe)],
                        env=env,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,timeout=240)
+            log=data/"steamplay-intel-run.log"
+            log_text=log.read_text(errors="replace") if log.is_file() else ""
+            report.write_text("PROBE_EXIT=" + str(result.returncode) + "\n"
+                              + result.stdout + "\n--- Wine log ---\n" + log_text)
+            print("PROBE_EXIT",result.returncode)
             print(result.stdout,end="")
             if result.returncode or "INTEL_STEAMCLIENT32_REDIRECT_OK" not in result.stdout:
-                log=data/"steamplay-intel-run.log"
-                if log.is_file():
-                    print("\n".join(log.read_text(errors="replace").splitlines()[-45:]))
+                import re
+                selected=[line for line in log_text.splitlines()
+                          if re.search(r"INTEL_BRIDGE_|err:|steamclient|ntdll\.dll|probe\.exe", line, re.I)]
+                print("\n".join(selected[-50:]))
+                print("PROBE_REPORT",report)
                 raise RuntimeError("Real 32-bit Steamclient redirect test failed.")
         finally:
             prefix=data/"pfx"
@@ -194,8 +201,10 @@ def main():
         raise RuntimeError("Unexpected ntdll source; refusing to guess.")
     print("Building only",TARGET,flush=True)
     jobs=subprocess.check_output(["/usr/sbin/sysctl","-n","hw.ncpu"],text=True).strip()
-    run(["/usr/bin/make","-j"+jobs,TARGET],cwd=build)
     new=build/TARGET
+    # Make performs an incremental dependency check and reuses the already
+    # compiled DLL when no sources have changed.
+    run(["/usr/bin/make","-j"+jobs,TARGET],cwd=build)
     if pe_contract(new)!=original_contract:
         raise RuntimeError("New ntdll export/import ABI differs from installed runtime; no replacement.")
     stopped()
@@ -208,7 +217,7 @@ def main():
     shutil.copy2(LIVE,backup)
     atomic_copy(new,LIVE)
     try:
-        probe()
+        probe(SUP/"steamclient32-probe.log")
     except BaseException:
         atomic_copy(backup,LIVE)
         print("Restored previous ntdll; existing prefixes unchanged.",file=sys.stderr)
