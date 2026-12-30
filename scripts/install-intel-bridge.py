@@ -21,12 +21,25 @@ TOOL = HOME / "Library/Application Support/Steam/compatibilitytools.d/steamplay-
 RES = Path(__file__).resolve().parent
 BRIDGE = TOOL / "bridge"
 RUNTIME = TOOL / "runtime"
+LEGACY = HOME / "Library/Application Support/Steam/Steam.AppBundle/Steam/Contents/MacOS/legacycompat"
+LEGACY_RECORD = SUP / "managed-legacycompat.json"
+MANIFEST = RES / "valve-packages.manifest"
+if not MANIFEST.is_file():
+    MANIFEST = RES.parent / "notproton/app/Sources/NotProtonApp/Resources/valve-packages.manifest"
+RUNNER = RES / "intel-run.sh"
+if not RUNNER.is_file():
+    RUNNER = RES.parent / "intel/tool/run"
 WANTED = {
     "steamclient.dll": 0x14c,
     "steamclient64.dll": 0x8664,
     "tier0_s64.dll": 0x8664,
     "vstdlib_s64.dll": 0x8664,
     "legacycompat/Steam.dll": 0x14c,
+    "legacycompat/SteamService.exe": (0x14c, 0x8664),
+    "legacycompat/iscriptevaluator.exe": (0x14c, 0x8664),
+    "legacycompat/steamclient.dll": 0x14c,
+    "legacycompat/steamclient64.dll": 0x8664,
+    "legacycompat/GameOverlayRenderer64.dll": 0x8664,
 }
 BUILT = {
     "bridge/steam.exe": 0x8664,
@@ -75,7 +88,7 @@ def atomic_copy(src, dst, mode=None):
             os.unlink(temp)
 def load_manifest():
     bases, packages, files = [], {}, {}
-    for line in (RES / "valve-packages.manifest").read_text().splitlines():
+    for line in MANIFEST.read_text().splitlines():
         p = line.split()
         if not p: continue
         if p[0] == "base": bases.append(p[1])
@@ -85,6 +98,88 @@ def load_manifest():
     if set(files) != set(WANTED):
         raise RuntimeError("Pinned Valve bridge manifest is incomplete.")
     return bases, packages, files
+def legacy_entries():
+    return {Path(rel).name: rel for rel in WANTED if rel.startswith("legacycompat/")}
+
+def read_legacy_record():
+    if not LEGACY_RECORD.exists():
+        return {}
+    if LEGACY_RECORD.is_symlink():
+        raise RuntimeError("Unexpected legacycompat ownership record.")
+    records = json.loads(LEGACY_RECORD.read_text())
+    if not isinstance(records, dict) or not set(records).issubset(legacy_entries()):
+        raise RuntimeError("Unexpected legacycompat ownership record.")
+    if any(not isinstance(value, str) or len(value) != 64 or any(c not in "0123456789abcdef" for c in value) for value in records.values()):
+        raise RuntimeError("Invalid legacycompat ownership checksum.")
+    return records
+
+def write_legacy_record(records):
+    fd, filename = tempfile.mkstemp(prefix=".legacy-record.", dir=SUP)
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(records, f, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(filename, LEGACY_RECORD)
+    finally:
+        if os.path.exists(filename):
+            os.unlink(filename)
+
+def preflight_legacy(stage):
+    if LEGACY.is_symlink():
+        raise RuntimeError("Unexpected Steam legacycompat directory symlink.")
+    records = read_legacy_record()
+    for name, rel in legacy_entries().items():
+        target = LEGACY / name
+        if target.is_symlink():
+            raise RuntimeError("Unexpected Steam legacycompat symlink: " + name)
+        if target.exists():
+            if not target.is_file() or digest(target) != digest(stage / rel):
+                raise RuntimeError("Existing Steam legacycompat file differs; not overwriting: " + name)
+    return records
+
+def install_legacy(stage, records):
+    """Steam invokes installscript evaluation by absolute host-side path.
+    Add the official files alongside Steam's generated evaluator scripts;
+    never overwrite an unrelated file or touch the VDFs."""
+    stopped()
+    LEGACY.mkdir(exist_ok=True)
+    for name, rel in legacy_entries().items():
+        target = LEGACY / name
+        source = stage / rel
+        expected = digest(source)
+        if target.is_symlink():
+            raise RuntimeError("Unexpected Steam legacycompat symlink: " + name)
+        if target.exists():
+            if not target.is_file() or digest(target) != expected:
+                raise RuntimeError("Existing Steam legacycompat file differs: " + name)
+            print("INTEL_LEGACYCOMPAT_PRESENT", name)
+            continue
+        records[name] = expected
+        write_legacy_record(records)
+        atomic_copy(source, target, 0o644)
+        if digest(target) != expected:
+            raise RuntimeError("Installed legacycompat checksum mismatch: " + name)
+        print("INTEL_LEGACYCOMPAT_INSTALLED", name)
+    print("INTEL_LEGACYCOMPAT_READY")
+
+def remove_legacy():
+    stopped()
+    records = read_legacy_record()
+    if LEGACY.is_symlink():
+        raise RuntimeError("Unexpected Steam legacycompat directory symlink.")
+    for name, expected in list(records.items()):
+        target = LEGACY / name
+        if target.is_symlink() or (target.exists() and (not target.is_file() or digest(target) != expected)):
+            print("INTEL_LEGACYCOMPAT_PRESERVED_CHANGED", name)
+            continue
+        if target.is_file():
+            target.unlink()
+            print("INTEL_LEGACYCOMPAT_REMOVED", name)
+        del records[name]
+        write_legacy_record(records)
+    # Keep the directory and Steam's generated evaluator scripts intact.
+
 def install():
     stopped()
     check_tool()
@@ -113,10 +208,14 @@ def install():
                     target.parent.mkdir(parents=True, exist_ok=True)
                     with z.open(inner) as source, target.open("wb") as out:
                         shutil.copyfileobj(source, out)
-                    if digest(target) != expected or machine(target) != WANTED[rel]:
+                    allowed = WANTED[rel] if isinstance(WANTED[rel], tuple) else (WANTED[rel],)
+                    if digest(target) != expected or machine(target) not in allowed:
                         raise RuntimeError("Valve DLL failed hash or architecture check: " + rel)
                     print("Verified", rel)
         stopped()
+        records = preflight_legacy(stage)
+        # Validate the launch script before publishing any changes.
+        subprocess.run(["/bin/bash", "-n", str(RUNNER)], check=True)
         # Save old launcher, but keep the backup out of the scan directory.
         history = SUP / "runner-backups"
         history.mkdir(exist_ok=True)
@@ -124,7 +223,8 @@ def install():
         shutil.copy2(TOOL / "run", backup / "run")
         for rel in WANTED:
             atomic_copy(stage / rel, BRIDGE / rel)
-        atomic_copy(RES / "intel-run.sh", TOOL / "run", 0o755)
+        install_legacy(stage, records)
+        atomic_copy(RUNNER, TOOL / "run", 0o755)
         print("INTEL_STEAMWORKS_BRIDGE_INSTALLED")
         print("Existing game prefixes are retained; bridge files are staged at launch.")
 

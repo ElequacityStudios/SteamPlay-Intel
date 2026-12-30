@@ -98,6 +98,7 @@ def remove():
         if archive.exists() or archive.is_symlink():
             raise RuntimeError("A runner archive already exists; refusing to overwrite it.")
     native.restore()
+    bridge.remove_legacy()
     if tool.exists():
         archive.parent.mkdir(parents=True, exist_ok=True)
         os.replace(tool, archive)
