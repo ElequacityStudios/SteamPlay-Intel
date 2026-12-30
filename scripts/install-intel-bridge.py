@@ -14,6 +14,7 @@ import struct
 import subprocess
 import tempfile
 import zipfile
+from macho_intel import intel_slice
 
 HOME = Path.home()
 SUP = HOME / "Library/Application Support/SteamPlay-Intel"
@@ -69,7 +70,7 @@ def check_tool():
         path = TOOL / rel
         if not path.is_file() or machine(path) != arch:
             raise RuntimeError("Missing or incompatible built component: " + rel)
-    subprocess.run(["/usr/bin/lipo", str(RUNTIME / "lib/wine/x86_64-unix/lsteamclient.so"), "-verify_arch", "x86_64"], check=True)
+    intel_slice(RUNTIME / "lib/wine/x86_64-unix/lsteamclient.so")
 def stopped():
     if subprocess.run(["/usr/bin/pgrep", "-x", "steam_osx"], stdout=subprocess.DEVNULL).returncode == 0:
         raise RuntimeError("Quit Steam before updating the game runner.")
@@ -234,7 +235,14 @@ def install():
         for rel in WANTED:
             atomic_copy(stage / rel, BRIDGE / rel)
         install_legacy(stage, records)
-        atomic_copy(RUNNER, TOOL / "run", 0o755)
+        if (TOOL / "python/bin/python3").is_file():
+            wrapper = RES / "intel-run-wrapper.sh"
+            if not wrapper.is_file():
+                wrapper = RES.parent / "intel/tool/run-wrapper.sh"
+            atomic_copy(RUNNER, TOOL / "run.py", 0o644)
+            atomic_copy(wrapper, TOOL / "run", 0o755)
+        else:
+            atomic_copy(RUNNER, TOOL / "run", 0o755)
         print("INTEL_STEAMWORKS_BRIDGE_INSTALLED")
         print("Existing game prefixes are retained; bridge files are staged at launch.")
 

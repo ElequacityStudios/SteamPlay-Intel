@@ -64,14 +64,23 @@ echo "Building native SwiftUI installer..."
 app="$work/SteamPlay-Intel.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp app/Info.plist "$app/Contents/Info.plist"
-for script in install-intel-native.py diagnose-intel-native.py inspect-intel-live-trial.py install-intel-bridge.py manage-intel.py runtime-payload.py; do
+for script in install-intel-native.py diagnose-intel-native.py inspect-intel-live-trial.py install-intel-bridge.py manage-intel.py runtime-payload.py release_deps.py macho_intel.py; do
     python3 -m py_compile "scripts/$script"
     cp "scripts/$script" "$app/Contents/Resources/"
 done
 cp intel/tool/run "$app/Contents/Resources/intel-run.sh"
+cp intel/tool/run-wrapper.sh "$app/Contents/Resources/intel-run-wrapper.sh"
+python3 - "$app/Contents/Resources" <<'PY'
+import sys
+from pathlib import Path
+sys.path.insert(0,"scripts")
+from release_deps import winetricks_into
+winetricks_into(Path(sys.argv[1]))
+PY
 cp tests/test-intel-runner.py "$app/Contents/Resources/test-intel-runner.py"
 if [ "${STEAMPLAY_INTEL_BUNDLE_RUNTIME:-0}" = 1 ]; then
     python3 scripts/runtime-payload.py package "$app/Contents/Resources"
+    "$app/Contents/Resources/runtime-payload/python/bin/python3" "$app/Contents/Resources/test-intel-runner.py" "$app/Contents/Resources/intel-run.sh"
 fi
 cp notproton/app/Sources/NotProtonApp/Resources/valve-packages.manifest "$app/Contents/Resources/"
 cp "$work/webui/libsteamplay-intel-live.dylib" "$app/Contents/Resources/"

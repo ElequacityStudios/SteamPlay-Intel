@@ -29,7 +29,7 @@ def stamp(p):
 print("LAUNCH_AUDIT_APPID", appid)
 runner = tool / "run"
 if runner.is_file():
-    data = runner.read_text(errors="replace")
+    data = ((tool / "run.py") if (tool / "run.py").is_file() else runner).read_text(errors="replace")
     print("RUNNER_SHA256", hashlib.sha256(runner.read_bytes()).hexdigest())
     print("RUNNER_KERNEL_LOCKS", "fcntl.flock" in data)
     print("RUNNER_INSTALLER_PROGRESS", 'self.kind == "progress"' in data)

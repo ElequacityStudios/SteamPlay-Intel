@@ -17,6 +17,7 @@ import stat
 import struct
 import subprocess
 import tempfile
+from macho_intel import intel_slice
 
 HOME = Path.home()
 SUP = HOME / "Library/Application Support/SteamPlay-Intel"
@@ -150,14 +151,7 @@ def verify_current_profile():
         0x68257c: "791fe99172aa09f7632ce1949b05cf04c3ce7e404e7520d049dcc3fe37b8eeaa",
     }
     source = ACTIVE.parent / "steamclient.dylib"
-    with tempfile.TemporaryDirectory(prefix="intel-profile-") as td:
-        thin = Path(td) / "steamclient"
-        archs = subprocess.check_output(["/usr/bin/lipo", str(source), "-archs"], text=True).split()
-        if archs == ["x86_64"]:
-            raw = source.read_bytes()
-        else:
-            run("/usr/bin/lipo", source, "-thin", "x86_64", "-output", thin)
-            raw = thin.read_bytes()
+    raw = intel_slice(source)
     magic, cpu, _, _, ncmds, size, _, _ = struct.unpack_from("<8I", raw)
     if magic != 0xfeedfacf or cpu != 0x01000007 or size + 32 > len(raw):
         raise RuntimeError("Unexpected Intel Mach-O.")
@@ -276,7 +270,7 @@ def install(pin=False, runtime_ui=False):
         if sha(path) is None:
             raise RuntimeError("Missing required file: " + str(path))
     for path in (BOOT, ACTIVE):
-        run("/usr/bin/lipo", path, "-verify_arch", "x86_64")
+        intel_slice(path)
     if not (STEAM / "compatibilitytools.d/steamplay-intel-proton/compatibilitytool.vdf").is_file():
         raise RuntimeError("Compatibility tool manifest is not installed.")
     with PLIST.open("rb") as f:
@@ -472,7 +466,7 @@ def update_backend():
                  "steam_osx.original", "steam_osx.signed", "steamui.original", "steamui.patched"):
         if sha(STATE / file) is None:
             raise RuntimeError("Missing installation state: " + file)
-    run("/usr/bin/lipo", SOURCE, "-verify_arch", "x86_64")
+    intel_slice(SOURCE)
     with tempfile.TemporaryDirectory(prefix=".backend-update.", dir=STATE) as td:
         staged = Path(td) / LIB.name
         atomic_copy(SOURCE, staged)

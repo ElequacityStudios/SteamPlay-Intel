@@ -15,6 +15,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+from release_deps import python_into
 
 HOME = Path.home()
 SUP = HOME / "Library/Application Support/SteamPlay-Intel"
@@ -27,7 +28,7 @@ REQUIRED = (LOADER, "runtime/bin/wine", "runtime/bin/wineserver",
             "runtime/lib/wine/x86_64-windows/lsteamclient.dll",
             "runtime/lib/wine/i386-windows/lsteamclient.dll",
             "runtime/lib/wine/x86_64-unix/lsteamclient.so",
-            "bridge/steam.exe", "compatibilitytool.vdf", "toolmanifest.vdf", "run", MARKER)
+            "bridge/steam.exe", "compatibilitytool.vdf", "toolmanifest.vdf", "run", "run.py", "python/bin/python3", MARKER)
 
 def digest(path):
     h = hashlib.sha256()
@@ -101,8 +102,10 @@ def package(resources):
         shutil.copy2(TOOL/"bridge/steam.exe",stage/"bridge/steam.exe")
         for rel in ("compatibilitytool.vdf","toolmanifest.vdf",MARKER):
             shutil.copy2(TOOL/rel,stage/rel)
-        shutil.copy2(ROOT/"intel/tool/run",stage/"run")
+        shutil.copy2(ROOT/"intel/tool/run",stage/"run.py")
+        shutil.copy2(ROOT/"intel/tool/run-wrapper.sh",stage/"run")
         (stage/"run").chmod(0o755)
+        python_into(stage/"python")
         data = {"format":1,"architecture":"x86_64","loader_sha256":record["sha256"],
                 "files":inventory(stage)}
         m = Path(td)/"runtime-payload.json"

@@ -5,18 +5,19 @@ No Steam data, Wine installation, or network access required.
 import os
 from pathlib import Path
 import shutil
+import shlex
 import signal
 import subprocess
 import sys
 import tempfile
 import time
 
-FAKE = r'''#!{python}
-import os, pathlib, subprocess, sys, time
-args = sys.argv[1:]
+FAKE = r'''import os, pathlib, subprocess, sys, time
+name = sys.argv[1]
+args = sys.argv[2:]
 prefix = pathlib.Path(os.environ["WINEPREFIX"])
 with open(os.environ["MOCK_EVENTS"],"a") as f:
-    if pathlib.Path(sys.argv[0]).name == "wineserver":
+    if name == "wineserver":
         f.write("server " + " ".join(args) + "\n")
         sys.exit(0)
     if args[0] == "wineboot":
@@ -65,9 +66,13 @@ def check(runner):
         root=Path(temp); tool=root/"tool"; tool.mkdir()
         shutil.copyfile(runner,tool/"run")
         runtime=tool/"runtime"
+        fake_script=root/"fake-wine.py"
+        fake_script.write_text(FAKE)
         for name in ("wine","wineserver"):
             path=runtime/"bin"/name; path.parent.mkdir(parents=True,exist_ok=True)
-            path.write_text(FAKE.format(python=sys.executable)); path.chmod(0o755)
+            path.write_text("#!/bin/sh\nexec " + shlex.quote(sys.executable) + " " +
+                            shlex.quote(str(fake_script)) + " " + name + ' "$@"\n')
+            path.chmod(0o755)
         for rel in ("bridge/steam.exe","bridge/steamclient.dll","bridge/steamclient64.dll","bridge/tier0_s64.dll","bridge/vstdlib_s64.dll","bridge/legacycompat/Steam.dll","runtime/lib/wine/i386-windows/lsteamclient.dll","runtime/lib/wine/x86_64-windows/lsteamclient.dll","runtime/lib/wine/x86_64-unix/lsteamclient.so"):
             path=tool/rel; path.parent.mkdir(parents=True,exist_ok=True); path.write_bytes(b"mock")
         client=root/"Steam Client"; (client/"legacycompat").mkdir(parents=True)

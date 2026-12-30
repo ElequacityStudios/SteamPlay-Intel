@@ -14,11 +14,16 @@ enum LocalInstaller {
         }
         let process = Process()
         let pipe = Pipe()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-        process.arguments = ["python3", resources.appendingPathComponent(script).path] + arguments
+        let python = resources.appendingPathComponent("runtime-payload/python/bin/python3")
+        let bundled = FileManager.default.isExecutableFile(atPath: python.path)
+        process.executableURL = bundled ? python : URL(fileURLWithPath: "/usr/bin/env")
+        process.arguments = (bundled ? [] : ["python3"]) + [resources.appendingPathComponent(script).path] + arguments
         var env = ProcessInfo.processInfo.environment
         env["PATH"] = "/opt/local/bin:/opt/local/sbin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
         env["PYTHONUNBUFFERED"] = "1"
+        env["PYTHONHOME"] = nil
+        env["PYTHONPATH"] = nil
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
         env["STEAMPLAY_INTEL_BACKEND_SOURCE"] = resources.appendingPathComponent("libsteamplay-intel-live.dylib").path
         env["STEAMPLAY_INTEL_REQUIRE_BUILD_INFO"] = "1"
         process.environment = env
