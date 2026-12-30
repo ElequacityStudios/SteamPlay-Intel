@@ -51,7 +51,15 @@ def probe():
     lib=ctypes.CDLL(str(loader))
     for symbol in ("vkGetInstanceProcAddr","vkGetDeviceProcAddr","vkCreateMetalSurfaceEXT"):
         if not getattr(lib,symbol,None): raise RuntimeError("Vulkan loader missing "+symbol)
-    env=dict(os.environ,VK_DRIVER_FILES=str(ICD),VK_ICD_FILENAMES=str(ICD))
+    # vulkaninfo 1.4.363 dlopens a bare libvulkan.dylib / libvulkan.1.dylib
+    # and otherwise checks /usr/local/lib, not MacPorts' /opt/local/lib.
+    # The absolute ctypes load above passed, so give this child the exact
+    # MacPorts search directory rather than installing global symlinks.
+    env=dict(os.environ,VK_DRIVER_FILES=str(ICD),VK_ICD_FILENAMES=str(ICD),
+             DYLD_LIBRARY_PATH="/opt/local/lib",
+             DYLD_FALLBACK_LIBRARY_PATH="/opt/local/lib",
+             VK_LOADER_DEBUG="error,warn,driver")
+    env.pop("DYLD_INSERT_LIBRARIES",None)
     for k in ("VK_ADD_DRIVER_FILES","VK_LOADER_DRIVERS_SELECT","VK_LOADER_DRIVERS_DISABLE",
               "VK_INSTANCE_LAYERS","VK_LAYER_PATH","VK_ADD_LAYER_PATH"):
         env.pop(k,None)
@@ -63,7 +71,10 @@ def probe():
     for line in raw.splitlines():
         if re.search(r"^\s*(deviceName|driverName|apiVersion|robustBufferAccess2|nullDescriptor|sparseBinding|descriptorBuffer|descriptorHeap)\s*=",line):
             print(line.strip())
-    if p.returncode: raise RuntimeError("Native Vulkan probe failed; see "+str(report))
+    if p.returncode:
+        print("--- Vulkan loader diagnostic (last 30 lines) ---",flush=True)
+        for line in raw.splitlines()[-30:]: print(line)
+        raise RuntimeError("Native Vulkan probe failed (exit "+str(p.returncode)+"); see "+str(report))
     if not re.search(r"deviceName\s*=.*(?:Radeon|RADV|AMD)",raw,re.I):
         raise RuntimeError("Native Radeon device not detected.")
     for feature in ("robustBufferAccess2","nullDescriptor"):
