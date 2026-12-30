@@ -11,6 +11,9 @@ EXPECTED = {
     "accessor": ("0x9323c", "0b5a35514f5b0c48d50ef776e2776ff0b813e3651808b4cb31be3e9745b96ff3"),
     "parser": ("0xb65728", "764a7a6b323957809d674fb5bc94855a4791852bdb6b9661eb2186e976e7bd5e"),
     "lookup": ("0x94208", "bc60c6f1ac670a1147495f234a98ff2c6e26814ffc9c31ff047457a54b67b4e2"),
+    "mapping_get": ("0x681d78", "36aaef8b61fad6ae60690a11e2674f8dfe1344452b15a4b4931fad5b8f87fccf"),
+    "mapping_set": ("0x680a90", "82d8d91b6f168956b10ed5109dff7dcdd7d219b7a5e64b7e864870900c9a9ed7"),
+    "app_tool": ("0x681bb0", "7101e71752c57e7e4941a816d4d257270ff78c3b995f54623f2e6e3093acf81f"),
 }
 def require(ok, message):
     if not ok:
@@ -38,6 +41,9 @@ entries = {
     "accessor": data["registry_accessors"][0]["function"],
     "parser": parser[0],
     "lookup": data["shared_calls"][0]["function"],
+    "mapping_get": only("CCompatManager::FindMapping"),
+    "mapping_set": only("CCompatManager::InternalSpecifyCompatTool"),
+    "app_tool": only("CCompatManager::FindToolForTargetApp"),
 }
 require(all(len(v) == 1 for v in data["message_type_strings"].values()) and
         len(data["message_type_strings"]) == 5, "RTTI evidence changed")

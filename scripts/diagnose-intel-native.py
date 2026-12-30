@@ -109,6 +109,14 @@ if recent(log):
         print("NATIVE_CURRENT_SESSION_BUILD", identity.group(1) if identity else "legacy-unidentified")
         for marker in sorted(set(re.findall(r"INTEL_LIVE_[A-Z_]+", "\n".join(current)))):
             print("NATIVE_CURRENT_SESSION", marker)
+        # Report only app IDs and Boolean mapping/resolution state.
+        for line in current:
+            detail = re.search(r"(INTEL_LIVE_(?:GET_TOOLS_OK|SPECIFY_MAPPING_OK|SPECIFY_RESOLUTION|SPECIFY_READBACK_FAILED)) appid=(\d+)(?: selected=([01]))?(?: active=([01]))?", line)
+            if detail:
+                kind, appid, selected, active_flag = detail.groups()
+                print("NATIVE_MAPPING_EVENT", kind, "appid=" + appid,
+                      "selected=" + selected if selected is not None else "",
+                      "active=" + active_flag if active_flag is not None else "")
         # Exact failure category (no path, address or raw Steam log).
         for line in current:
             if "webui:" in line:

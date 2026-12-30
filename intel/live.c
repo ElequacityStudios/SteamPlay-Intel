@@ -1,7 +1,5 @@
-/* First live integration: register the real GetCompatTools service and
- * report the tool only if Steam itself has registered the manifest.
- * SpecifyCompatTool remains deliberately unimplemented until request layout
- * and native mapping are validated in the real client. */
+/* Intel WebUI compatibility service: real native tool enumeration and
+ * per-app mapping. No fabricated selections or external mapping database. */
 #include "gate.h"
 #include "backend-mode.h"
 #include "webui.h"
@@ -41,6 +39,10 @@ extern uintptr_t np_rtti_vptr(const struct mach_header_64 *, intptr_t,
                               uintptr_t, size_t, const char *);
 typedef void *(*lookup_fn)(void *, const char *);
 static lookup_fn lookup_tool;
+typedef void *(*mapping_get_fn)(void *, uint32_t);
+typedef void (*mapping_set_fn)(void *, uint32_t, const char *, const char *, uint32_t);
+static mapping_get_fn find_mapping, find_app_tool;
+static mapping_set_fn set_mapping;
 static const struct mach_header_64 *client;
 static intptr_t slide;
 static uintptr_t code;
@@ -74,32 +76,149 @@ static void string(struct writer *w, unsigned field, const char *s) {
     blob(w, field, s, strlen(s));
 }
 
-static int get_tools(uintptr_t req, uintptr_t resp) {
-    (void)req;
+static int read_cstring(uintptr_t address, char *out, size_t cap) {
+    if (!address || !cap) return 0;
+    for (size_t i = 0; i < cap; ++i) {
+        if (!safe_read(address + i, out + i, 1)) return 0;
+        if (!out[i]) return 1;
+    }
+    out[cap - 1] = 0;
+    return 0;
+}
+
+/* Apple's libc++ string ABI is the same shape used by upstream NotProton:
+ * 24-byte string, high bit of the final byte is the long representation.
+ * Read only the single permitted tool name or empty selection. */
+static int specify_name(uintptr_t req, char *out, size_t cap) {
+    uintptr_t tagged = 0;
+    unsigned char storage[24];
+    if (!safe_read(req + 24, &tagged, sizeof(tagged))) return 0;
+    uintptr_t ptr = tagged & ~(uintptr_t)1;
+    if (!ptr) { out[0] = 0; return 1; }
+    if (!safe_read(ptr, storage, sizeof(storage))) return 0;
+    if (storage[23] & 0x80) {
+        uintptr_t chars = 0;
+        memcpy(&chars, storage, sizeof(chars));
+        return read_cstring(chars, out, cap);
+    }
+    size_t len = storage[23];
+    if (len >= sizeof(storage) || len >= cap || storage[len] != 0) return 0;
+    memcpy(out, storage, len + 1);
+    return 1;
+}
+
+static int request_appid(uintptr_t req, size_t offset, uint32_t mask, uint32_t *appid) {
+    uint32_t bits = 0;
+    *appid = 0;
+    if (!safe_read(req + 16, &bits, sizeof(bits))) return 0;
+    return !(bits & mask) || safe_read(req + offset, appid, sizeof(*appid));
+}
+
+static uintptr_t manager(void) {
     uintptr_t mgr = np_intel_gate_manager();
     unsigned char flag = 0;
-    if (!mgr || !lookup_tool || !safe_read(mgr + 0x810, &flag, 1) || flag != 1) {
-        NP_WARN("INTEL_LIVE_MANAGER_NOT_READY");
-        return 1; /* empty, not a fabricated tool */
-    }
-    void *tool = lookup_tool((void *)mgr, tool_name);
+    return mgr && safe_read(mgr + 0x810, &flag, 1) && flag == 1 ? mgr : 0;
+}
+
+static int named_tool(void *tool) {
     uintptr_t name_pointer = 0;
     char actual[sizeof(tool_name)];
-    if (!tool || !safe_read((uintptr_t)tool + 0x48, &name_pointer, sizeof(name_pointer)) ||
-        !safe_read(name_pointer, actual, sizeof(actual)) ||
-        memcmp(actual, tool_name, sizeof(tool_name))) {
+    return tool && safe_read((uintptr_t)tool + 0x48, &name_pointer, sizeof(name_pointer)) &&
+           read_cstring(name_pointer, actual, sizeof(actual)) && !strcmp(actual, tool_name);
+}
+
+static int selected_mapping(uintptr_t mgr, uint32_t appid, char *out, size_t cap) {
+    out[0] = 0;
+    if (!mgr || !find_mapping || !appid) return 0;
+    void *entry = find_mapping((void *)mgr, appid);
+    if (!entry) return 1;
+    uintptr_t name = 0;
+    if (!safe_read((uintptr_t)entry, &name, sizeof(name))) return 0;
+    return !name || read_cstring(name, out, cap);
+}
+
+static void bool_field(struct writer *w, unsigned field, int value) {
+    varint(w, field * 8);
+    varint(w, value ? 1 : 0);
+}
+
+static int get_tools(uintptr_t req, uintptr_t resp) {
+    uint32_t appid = 0;
+    if (!request_appid(req, 24, 1, &appid)) {
+        NP_ERR("INTEL_LIVE_GET_REQUEST_INVALID");
+        return 2;
+    }
+    uintptr_t mgr = manager();
+    if (!mgr || !lookup_tool) {
+        NP_WARN("INTEL_LIVE_MANAGER_NOT_READY");
+        return 1;
+    }
+    if (!named_tool(lookup_tool((void *)mgr, tool_name))) {
         NP_WARN("INTEL_LIVE_TOOL_NOT_REGISTERED");
         return 1;
     }
+
+    char chosen[256] = "";
+    if (appid && !selected_mapping(mgr, appid, chosen, sizeof(chosen))) {
+        NP_ERR("INTEL_LIVE_MAPPING_READ_FAILED appid=%u", appid);
+        return 2;
+    }
+    int selected = !strcmp(chosen, tool_name);
+    int active = appid && find_app_tool && named_tool(find_app_tool((void *)mgr, appid));
+
     struct writer item = {.ok = 1}, reply = {.ok = 1};
     string(&item, 1, tool_name);
     string(&item, 2, tool_display);
+    bool_field(&item, 3, 0);
+    bool_field(&item, 4, active);
+    bool_field(&item, 5, 0);
+    bool_field(&item, 6, 0);
     blob(&reply, 1, item.buf, item.len);
+    /* Actual native selection, not just an optimistic UI state. */
+    string(&reply, 3, chosen);
     if (!item.ok || !reply.ok || !np_webui_parse_into(resp, reply.buf, (uint32_t)reply.len)) {
         NP_ERR("INTEL_LIVE_RESPONSE_REJECTED");
         return 2;
     }
-    NP_LOG("INTEL_LIVE_GET_TOOLS_OK (native registered tool)");
+    NP_LOG("INTEL_LIVE_GET_TOOLS_OK appid=%u selected=%d active=%d", appid, selected, active);
+    return 1;
+}
+
+static int specify_tool(uintptr_t req, uintptr_t resp) {
+    (void)resp;
+    uint32_t appid = 0;
+    char name[256];
+    if (!request_appid(req, 32, 2, &appid) || !specify_name(req, name, sizeof(name))) {
+        NP_ERR("INTEL_LIVE_SPECIFY_REQUEST_INVALID");
+        return 2;
+    }
+    /* Global defaults can affect every native game. This first mapping
+       implementation deliberately supports explicit per-game choices only. */
+    if (!appid) {
+        NP_WARN("INTEL_LIVE_SPECIFY_GLOBAL_UNSUPPORTED");
+        return 2;
+    }
+    if (*name && strcmp(name, tool_name)) {
+        NP_WARN("INTEL_LIVE_SPECIFY_UNKNOWN_TOOL appid=%u", appid);
+        return 2;
+    }
+    uintptr_t mgr = manager();
+    if (!mgr || !set_mapping || !find_mapping || !lookup_tool ||
+        (*name && !named_tool(lookup_tool((void *)mgr, tool_name)))) {
+        NP_WARN("INTEL_LIVE_SPECIFY_MANAGER_UNAVAILABLE appid=%u", appid);
+        return 2;
+    }
+    /* The audited Intel implementation copies both C strings, stores the
+       priority, and invokes the native mapping update path. */
+    set_mapping((void *)mgr, appid, name, "", 250);
+    char actual[256];
+    if (!selected_mapping(mgr, appid, actual, sizeof(actual)) || strcmp(actual, name)) {
+        NP_ERR("INTEL_LIVE_SPECIFY_READBACK_FAILED appid=%u", appid);
+        return 2;
+    }
+    NP_LOG("INTEL_LIVE_SPECIFY_MAPPING_OK appid=%u selected=%d", appid, !!*name);
+    int resolved = find_app_tool && named_tool(find_app_tool((void *)mgr, appid));
+    NP_LOG("INTEL_LIVE_SPECIFY_RESOLUTION appid=%u active=%d", appid, resolved);
     return 1;
 }
 
@@ -120,6 +239,20 @@ static void install_service(void *address, DobbyRegisterContext *ctx) {
         return;
     }
     NP_LOG("INTEL_LIVE_GET_TOOLS_ROUTE_OK");
+
+    uintptr_t set_req = np_rtti_vptr(client, slide, code, code_size,
+                                     "40CCompatManager_SpecifyCompatTool_Request");
+    uintptr_t set_resp = np_rtti_vptr(client, slide, code, code_size,
+                                      "41CCompatManager_SpecifyCompatTool_Response");
+    if (!set_req || !set_resp) {
+        NP_ERR("INTEL_LIVE_SPECIFY_TYPES_UNRESOLVED");
+        return;
+    }
+    if (!np_webui_register_route("CompatManager.SpecifyCompatTool#1", set_req, set_resp, specify_tool)) {
+        NP_ERR("INTEL_LIVE_SPECIFY_ROUTE_FAILED");
+        return;
+    }
+    NP_LOG("INTEL_LIVE_SPECIFY_ROUTE_OK");
 }
 
 static void *worker(void *unused) {
@@ -163,6 +296,17 @@ static void *worker(void *unused) {
         NP_WARN("INTEL_LIVE_HOOKS_BLOCKED_BY_SIGNING_POLICY");
         return NULL;
     }
+    void *get_site = NULL, *set_site = NULL, *app_site = NULL;
+    if (np_intel_gate_validate(client, slide, &np_profile_mapping_get, &get_site) ||
+        np_intel_gate_validate(client, slide, &np_profile_mapping_set, &set_site) ||
+        np_intel_gate_validate(client, slide, &np_profile_app_tool, &app_site)) {
+        NP_ERR("INTEL_LIVE_MAPPING_PROFILE_MISMATCH");
+        return NULL;
+    }
+    find_mapping = (mapping_get_fn)get_site;
+    set_mapping = (mapping_set_fn)set_site;
+    find_app_tool = (mapping_get_fn)app_site;
+    NP_LOG("INTEL_LIVE_MAPPING_PROFILE_OK");
     NP_LOG("INTEL_LIVE_PRE_GATE_HOOK");
     if (np_intel_gate_install(client, slide)) {
         NP_ERR("INTEL_LIVE_GATE_INSTALL_FAILED"); return NULL;
