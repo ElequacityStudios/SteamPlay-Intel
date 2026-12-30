@@ -28,3 +28,7 @@ Test normal Steam launch, install/download, Half-Life fresh setup, gameplay,
 exit/relaunch, another 32-bit and 64-bit title where available, and remove/repair.
 Audit relocatable native dependencies and all upstream licenses/source-code
 obligations before public distribution. Ad-hoc signing is not notarization.
+
+## App updates
+
+The Installation tab derives its label from installed integration state and newer releases, not Steam connectivity. The updater only accepts a newer stable GitHub release with a versioned `vX.Y.Z` tag (or `X.Y.Z`) and an asset named `SteamPlay-Intel-X.Y.Z-intel.dmg` with a GitHub SHA-256 digest. The local `-intel-test.dmg` is intentionally not an automatic update asset. Test release selection offline using `python3 tests/test-app-update.py`. Test the full download, replacement, relaunch and integration installation using a published release only after approval. No release is published by the build scripts.

@@ -15,8 +15,6 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import urllib.error
-import urllib.request
 
 REPO="ElequacityStudios/SteamPlay-Intel"
 API="https://api.github.com/repos/"+REPO+"/releases/latest"
@@ -27,16 +25,25 @@ def version_tuple(value):
     m=re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)",value)
     return tuple(map(int,m.groups())) if m else None
 
+def fetch_release():
+    # Use macOS curl's system trust store instead of the standalone
+    # interpreter's potentially unconfigured CA bundle.
+    with tempfile.TemporaryDirectory(prefix="intel-release-check-") as td:
+        body=Path(td)/"release.json"
+        status=subprocess.check_output(["/usr/bin/curl","--silent","--show-error",
+            "--proto","=https","--connect-timeout","8","--max-time","20",
+            "-H","User-Agent: SteamPlay-Intel-Updater",
+            "-H","Accept: application/vnd.github+json",
+            "--output",str(body),"--write-out","%{http_code}",API],text=True).strip()
+        if status=="404": return None
+        if status!="200": raise RuntimeError("GitHub release check returned HTTP "+status)
+        return json.loads(body.read_text())
+
 def latest(current):
     current_tuple=version_tuple(current)
     if current_tuple is None: raise RuntimeError("Unknown installed app version.")
-    request=urllib.request.Request(API,headers={"User-Agent":"SteamPlay-Intel-Updater","Accept":"application/vnd.github+json"})
-    try:
-        with urllib.request.urlopen(request,timeout=15) as response:
-            release=json.load(response)
-    except urllib.error.HTTPError as error:
-        if error.code==404: return None
-        raise
+    release=fetch_release()
+    if release is None: return None
     v=version_tuple(release.get("tag_name",""))
     if release.get("draft") or release.get("prerelease") or v is None or v<=current_tuple: return None
     version=".".join(map(str,v))
@@ -146,6 +153,7 @@ def prepare(current,app,pid,wanted):
                 candidate=metadata(source)
                 if (candidate.get("CFBundleIdentifier")!=BUNDLE_ID or
                     candidate.get("CFBundleShortVersionString")!=release["version"] or
+                    candidate.get("CFBundleExecutable")!="SteamPlay-Intel" or
                     not (source/"Contents/Resources/runtime-payload.json").is_file() or
                     not (source/"Contents/Resources/runtime-payload/python/bin/python3").is_file()):
                     raise RuntimeError("Release app identity or runtime payload does not match.")

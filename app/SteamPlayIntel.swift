@@ -57,6 +57,7 @@ final class InstallerModel: ObservableObject {
     @Published var busy = false
     @Published var prefixBusy = false
     @Published var diagnostics = ""
+    @Published var lastOperationLog = ""
     @Published var installed = false
     @Published var backendMatches = true
     @Published var releaseVersion: String?
@@ -166,7 +167,7 @@ final class InstallerModel: ObservableObject {
                 let update = await Task.detached(priority: .userInitiated) {
                     LocalInstaller.invoke("app-update.py", ["prepare", current, appPath, pid, remote])
                 }.value
-                diagnostics = update.output
+                lastOperationLog = update.output
                 if update.code == 0 && update.output.contains("INTEL_APP_UPDATE_READY") {
                     NSApplication.shared.terminate(nil)
                     return
@@ -180,7 +181,8 @@ final class InstallerModel: ObservableObject {
             }.value
             let status = await Task.detached(priority: .utility) { LocalInstaller.status() }.value
             consumeStatus(status)
-            diagnostics = result.output + "\n--- Current status ---\n" + status.output
+            lastOperationLog = result.output
+            diagnostics = status.output
             busy = false
             if result.code != 0 { operationError = "Operation failed. See Developer for details." }
         }
@@ -267,7 +269,9 @@ struct ContentView: View {
     private var developerText: String {
         "App version: \(appVersion) (\(appRevision.prefix(8)))\n" +
         "Steam running: \(model.steamRunning)\n" +
-        model.updateDiagnostic + "\n\n" + model.diagnostics
+        model.updateDiagnostic + "\n\n" +
+        (model.lastOperationLog.isEmpty ? "" : "--- Last operation ---\n" + model.lastOperationLog + "\n\n") +
+        model.diagnostics
     }
 
     var body: some View {
