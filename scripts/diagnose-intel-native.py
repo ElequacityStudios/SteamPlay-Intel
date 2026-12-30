@@ -3,6 +3,7 @@
 import datetime
 import hashlib
 import json
+import os
 from pathlib import Path
 import plistlib
 import re
@@ -31,6 +32,23 @@ def digest(path):
             h.update(chunk)
     return h.hexdigest()
 
+source = Path(os.environ.get("STEAMPLAY_INTEL_BACKEND_SOURCE", str(sup / "live-trial/libsteamplay-intel-live.dylib")))
+packaged = source.parent / "build-info.json"
+if packaged.is_file():
+    try:
+        info = json.loads(packaged.read_text())
+        revision = info.get("revision", "")
+        if re.fullmatch(r"[0-9a-f]{40}", revision):
+            print("NATIVE_INSTALLER_BUILD", revision)
+            expected = info.get("sha256")
+            source_sha = digest(source)
+            deployed_sha = digest(state / "libsteamplay-intel-live.dylib")
+            print("NATIVE_PACKAGED_BACKEND_VALID", expected == source_sha)
+            print("NATIVE_DEPLOYED_BACKEND_MATCH", expected == deployed_sha and expected == source_sha)
+            print("NATIVE_PACKAGED_BACKEND_SHA256", source_sha)
+            print("NATIVE_DEPLOYED_BACKEND_SHA256", deployed_sha)
+    except (OSError, ValueError, TypeError):
+        print("NATIVE_INSTALLER_BUILD_INVALID")
 for label, path in (("bootstrap", Path("/Applications/Steam.app/Contents/MacOS/steam_osx")),
                     ("client", active / "steam_osx")):
     p = subprocess.run(["/usr/bin/codesign", "-dv", "--verbose=4", str(path)],
@@ -87,6 +105,8 @@ if recent(log):
         session_pid = re.search(r"pid=(\d+)", lines[starts[-1]])
         print("NATIVE_CURRENT_SESSION_RUNNING", bool(session_pid and session_pid.group(1) in pids))
         current = lines[starts[-1]:]
+        identity = re.search(r"STEAMPLAY_INTEL_BUILD=([0-9a-f]{40}|unversioned)", current[0])
+        print("NATIVE_CURRENT_SESSION_BUILD", identity.group(1) if identity else "legacy-unidentified")
         for marker in sorted(set(re.findall(r"INTEL_LIVE_[A-Z_]+", "\n".join(current)))):
             print("NATIVE_CURRENT_SESSION", marker)
         # Exact failure category (no path, address or raw Steam log).

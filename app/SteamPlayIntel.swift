@@ -20,6 +20,7 @@ enum LocalInstaller {
         env["PATH"] = "/opt/local/bin:/opt/local/sbin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
         env["PYTHONUNBUFFERED"] = "1"
         env["STEAMPLAY_INTEL_BACKEND_SOURCE"] = resources.appendingPathComponent("libsteamplay-intel-live.dylib").path
+        env["STEAMPLAY_INTEL_REQUIRE_BUILD_INFO"] = "1"
         process.environment = env
         process.standardOutput = pipe
         process.standardError = pipe
@@ -50,6 +51,7 @@ final class InstallerModel: ObservableObject {
     @Published var lastOperation = ""
     @Published var installed = false
     @Published var backendEnabled = false
+    @Published var backendMatches = false
     @Published var ready = false
     @Published var hasError = false
     @Published var steamPresent = FileManager.default.fileExists(atPath: "/Applications/Steam.app")
@@ -72,10 +74,11 @@ final class InstallerModel: ObservableObject {
             }.value
             diagnostics = operation == "status" ? status.output : result.output + "\n--- Current status ---\n" + status.output
             steamPresent = FileManager.default.fileExists(atPath: "/Applications/Steam.app")
-            steamRunning = NSWorkspace.shared.runningApplications.contains { $0.executableURL?.lastPathComponent == "steam_osx" }
+            steamRunning = status.output.contains("NATIVE_STEAM_RUNNING True")
             installed = status.output.contains("NATIVE_INSERT_DECLARED True") &&
                 !status.output.contains("INTEL_NATIVE_NOT_INSTALLED")
             backendEnabled = status.output.contains("INTEL_NATIVE_BACKEND_MODE backend")
+            backendMatches = status.output.contains("NATIVE_DEPLOYED_BACKEND_MATCH True")
             // A successful installation or hook test is NOT a working game runner.
             let live = status.output.components(separatedBy: "\n").filter { $0.hasPrefix("NATIVE_CURRENT_SESSION ") }.joined(separator: "\n")
             ready = status.output.contains("NATIVE_CURRENT_SESSION_RUNNING True") && live.contains("INTEL_LIVE_GET_TOOLS_OK") && (live.contains("INTEL_LIVE_RUNTIME_UI_SERVED") || live.contains("INTEL_LIVE_SESSION_UI_APPLIED")) &&
@@ -85,6 +88,8 @@ final class InstallerModel: ObservableObject {
                 message = "Operation failed. See local diagnostics."
             } else if operation == "restore" {
                 message = "Original Steam files restored."
+            } else if installed && !backendMatches {
+                message = "A different backend is installed. Update backend before testing."
             } else if ready {
                 message = "Tool-list service responded. Game launching remains experimental."
             } else if installed {
@@ -125,6 +130,8 @@ struct ContentView: View {
     @State private var restoreConfirm = false
     @State private var showDetails = false
     @State private var backendConfirm = false
+    private let appVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "unknown"
+    private let appRevision = Bundle.main.object(forInfoDictionaryKey: "SteamPlayIntelBuildRevision") as? String ?? "unidentified"
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
@@ -135,6 +142,7 @@ struct ContentView: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("SteamPlay-Intel").font(.system(size: 27, weight: .semibold))
                     Text("Native Steam compatibility • Intel macOS").foregroundStyle(.secondary)
+                    Text("Version \(appVersion) • \(appRevision.prefix(8))").font(.caption.monospaced()).foregroundStyle(.secondary)
                 }
                 Spacer()
                 Text("Experimental").font(.caption.weight(.medium)).foregroundStyle(.secondary)
@@ -158,6 +166,10 @@ struct ContentView: View {
                 Button(model.installed ? "Repair integration" : "Install integration") { installConfirm = true }
                     .buttonStyle(.borderedProminent)
                     .disabled(model.busy || !model.steamPresent)
+                if model.installed {
+                    Button("Update backend") { model.perform("update-backend") }
+                        .disabled(model.busy || model.steamRunning || model.backendMatches)
+                }
                 Button("Restore Steam…") { restoreConfirm = true }
                     .disabled(model.busy || !model.installed)
                 Spacer()
@@ -176,7 +188,7 @@ struct ContentView: View {
                 Button(model.backendEnabled ? "Disable native hooks" : "Test native hooks…") {
                     if model.backendEnabled { model.perform("ui-only") }
                     else { backendConfirm = true }
-                }.disabled(model.busy || !model.installed || model.steamRunning)
+                }.disabled(model.busy || !model.installed || model.steamRunning || !model.backendMatches)
             }
             DisclosureGroup("Local diagnostics", isExpanded: $showDetails) {
                 VStack(alignment: .trailing, spacing: 8) {

@@ -22,6 +22,11 @@
 #include <errno.h>
 #include <sys/types.h>
 
+#ifndef NP_BUILD_REVISION
+#define NP_BUILD_REVISION "unversioned"
+#endif
+static const char np_build_identity[] = "STEAMPLAY_INTEL_BUILD=" NP_BUILD_REVISION;
+
 /* Inspect Darwin code signing status; never change kernel policy. */
 extern void np_ui_enable(void);
 extern void np_startup_restore(const char *);
@@ -185,7 +190,7 @@ static void start_trial(void) {
         strcmp(getprogname(), "steam_osx")) return;
     np_log_file = fopen(path, "a");
     if (np_log_file) setlinebuf(np_log_file);
-    NP_LOG("INTEL_LIVE_LIBRARY_LOADED pid=%d", getpid());
+    NP_LOG("INTEL_LIVE_LIBRARY_LOADED pid=%d %s", getpid(), np_build_identity);
     /* Allow the bootstrapper to relaunch the canonical client, but start
        hooks only in that client and stop propagating our library to helpers. */
     const char *expected = getenv("STEAMPLAY_INTEL_ACTIVE_EXE");

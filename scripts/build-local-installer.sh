@@ -8,6 +8,13 @@ test "$(uname -m)" = x86_64 || { echo "This build is for Intel macOS."; exit 1; 
 for cmd in git python3 cmake ninja clang xcrun; do
     command -v "$cmd" >/dev/null || { echo "Missing required command: $cmd"; exit 1; }
 done
+# Do not replace a bundle while its old SwiftUI process is still alive.
+if /usr/bin/pgrep -x SteamPlay-Intel >/dev/null; then
+    echo "Quit SteamPlay-Intel.app completely (Command-Q), then rerun this script."
+    exit 1
+fi
+revision="$(git rev-parse --verify HEAD)"
+echo "Building SteamPlay-Intel revision $revision"
 git submodule update --init --recursive
 work="$(mktemp -d "$ROOT/.installer-build.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
@@ -38,7 +45,7 @@ cmake -S "$work/dobby" -B "$work/dobby-build" -G Ninja \
 cmake --build "$work/dobby-build" --target dobby_static --parallel "$(sysctl -n hw.ncpu)"
 lib="$(find "$work/dobby-build" -name libdobby.a -type f | head -n 1)"
 test -n "$lib"
-clang -arch x86_64 -dynamiclib -Iintel -I"$work/webui" \
+clang -arch x86_64 -dynamiclib "-DNP_BUILD_REVISION=\"$revision\"" -Iintel -I"$work/webui" \
   -I"$work/capstone/include" -I"$work/dobby/include" \
   -Inotproton/dylib/core -Inotproton/dylib/util \
   intel/live.c intel/ui-runtime.c intel/startup-handoff.c intel/webui.c intel/rtti.c intel/gate.c \
@@ -61,19 +68,50 @@ for script in install-intel-native.py diagnose-intel-native.py inspect-intel-liv
 done
 cp "$work/webui/libsteamplay-intel-live.dylib" "$app/Contents/Resources/"
 /usr/bin/codesign -f -s - "$app/Contents/Resources/libsteamplay-intel-live.dylib"
+/usr/libexec/PlistBuddy -c "Add :SteamPlayIntelBuildRevision string $revision" "$app/Contents/Info.plist"
+python3 - "$app/Contents/Resources" "$revision" <<'PY'
+import hashlib, json, pathlib, sys
+resources = pathlib.Path(sys.argv[1])
+revision = sys.argv[2]
+payload = (resources / "libsteamplay-intel-live.dylib").read_bytes()
+assert ("STEAMPLAY_INTEL_BUILD=" + revision).encode() in payload, "Compiled backend revision missing"
+(resources / "build-info.json").write_text(json.dumps({
+    "revision": revision, "sha256": hashlib.sha256(payload).hexdigest()
+}, indent=2) + "\n")
+print("INTEL_PACKAGED_BACKEND_VERIFIED", revision)
+PY
 xcrun swiftc -parse-as-library -target x86_64-apple-macos14.0 -O \
   -framework SwiftUI -framework AppKit app/SteamPlayIntel.swift -o "$app/Contents/MacOS/SteamPlay-Intel"
 /usr/bin/plutil -lint "$app/Contents/Info.plist"
 /usr/bin/codesign -f -s - "$app"
 /usr/bin/codesign --verify --strict "$app"
 mkdir -p "$HOME/Applications"
+archive="$HOME/Library/Application Support/SteamPlay-Intel/installer-archives"
+mkdir -p "$archive"
 dest="$HOME/Applications/SteamPlay-Intel.app"
+if /usr/bin/pgrep -x SteamPlay-Intel >/dev/null; then
+    echo "Quit SteamPlay-Intel.app before replacing the installer."
+    exit 1
+fi
+# Move only our old automatically generated backups outside Applications, and
+# unregister them so Spotlight cannot launch an obsolete installer.
+lsregister="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+archive_app() {
+    local src="$1" id backup
+    id="$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$src/Contents/Info.plist" 2>/dev/null || true)"
+    test "$id" = org.elequacity.steamplay-intel || return 1
+    backup="$(mktemp -d "$archive/installer.XXXXXX")"
+    "$lsregister" -u "$src" || true
+    mv "$src" "$backup/SteamPlay-Intel.app"
+}
+for old in "$HOME/Applications"/.steamplay-intel-old.*/SteamPlay-Intel.app; do
+    [ -d "$old" ] || continue
+    if archive_app "$old"; then rmdir "$(dirname "$old")" 2>/dev/null || true; fi
+done
 if [ -e "$dest" ]; then
-    id="$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$dest/Contents/Info.plist" 2>/dev/null || true)"
-    test "$id" = org.elequacity.steamplay-intel || { echo "Destination is an unrelated app."; exit 1; }
-    backup="$(mktemp -d "$HOME/Applications/.steamplay-intel-old.XXXXXX")"
-    mv "$dest" "$backup/SteamPlay-Intel.app"
+    archive_app "$dest" || { echo "Destination is an unrelated app."; exit 1; }
 fi
 mv "$app" "$dest"
-echo "INTEL_LOCAL_INSTALLER_APP_READY"
-open "$dest"
+"$lsregister" -f "$dest" || true
+echo "INTEL_LOCAL_INSTALLER_APP_READY $revision"
+open -n "$dest"

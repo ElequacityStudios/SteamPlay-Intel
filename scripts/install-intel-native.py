@@ -52,6 +52,23 @@ def sha(path):
             h.update(chunk)
     return h.hexdigest()
 
+def packaged_payload():
+    """When called by the local SwiftUI app, require the exact packaged backend."""
+    path = SOURCE.parent / "build-info.json"
+    if not path.is_file():
+        if os.environ.get("STEAMPLAY_INTEL_REQUIRE_BUILD_INFO") == "1":
+            raise RuntimeError("Installer has no build information. Rebuild the app.")
+        return None
+    data = json.loads(path.read_text())
+    revision = data.get("revision", "")
+    if len(revision) != 40 or any(c not in "0123456789abcdef" for c in revision):
+        raise RuntimeError("Invalid installer build revision.")
+    if sha(SOURCE) != data.get("sha256"):
+        raise RuntimeError("Packaged backend checksum mismatch.")
+    if ("STEAMPLAY_INTEL_BUILD=" + revision).encode() not in SOURCE.read_bytes():
+        raise RuntimeError("Packaged library does not contain the declared build revision.")
+    return data
+
 def stopped():
     for name in ("steam_osx", "steam"):
         if subprocess.run(["/usr/bin/pgrep", "-x", name],
@@ -222,6 +239,7 @@ def repair(runtime_ui=False):
 
 def install(pin=False, runtime_ui=False):
     stopped()
+    payload = packaged_payload()
     if pin:
         verify_current_profile()
         ui_bytes = ui_repair_bytes()
@@ -273,8 +291,11 @@ def install(pin=False, runtime_ui=False):
         shutil.copy2(SOURCE, library)
         for file in (client, library):
             run("/usr/bin/xattr", "-c", file)
-            run("/usr/bin/codesign", "-f", "-s", "-", "--options", "0", file)
+            if file == client or payload is None:
+                run("/usr/bin/codesign", "-f", "-s", "-", "--options", "0", file)
             run("/usr/bin/codesign", "--verify", "--strict", file)
+        if payload and sha(library) != payload["sha256"]:
+            raise RuntimeError("Staging altered the packaged backend.")
         staged_plist = app / "Contents/Info.plist"
         with staged_plist.open("wb") as f:
             plistlib.dump(metadata, f, sort_keys=False)
@@ -354,6 +375,10 @@ def install(pin=False, runtime_ui=False):
                              "original": original, "patched": sha(new)})
             save_manifest(info)
             atomic_copy(library, LIB)
+            if payload:
+                if sha(LIB) != payload["sha256"]:
+                    raise RuntimeError("Installed backend checksum mismatch.")
+                print("INTEL_NATIVE_DEPLOYED_BUILD", payload["revision"])
             if runtime_ui:
                 active_record = next(item for item in info if item["path"] == str(ACTIVE))
                 atomic_copy(BACKUP / active_record["backup"], STATE / "steam_osx.original")
@@ -395,6 +420,53 @@ def install(pin=False, runtime_ui=False):
         else:
             print("Steam updates remain enabled and may replace modified files.")
 
+def update_backend():
+    """Update only our own dylib; retain the working Steam transaction and mode."""
+    stopped()
+    payload = packaged_payload()
+    if not payload:
+        raise RuntimeError("Use the rebuilt installer app to update the backend.")
+    if not MANIFEST.is_file() or not LIB.is_file():
+        raise RuntimeError("No existing native installation. Use Install integration.")
+    verify_current_profile()
+    with PLIST.open("rb") as f:
+        env = plistlib.load(f).get("LSEnvironment", {})
+    if env.get("DYLD_INSERT_LIBRARIES") != str(LIB) or env.get("STEAMPLAY_INTEL_SESSION_UI") != "1" or env.get("STEAMPLAY_INTEL_STATE_DIR") != str(STATE):
+        raise RuntimeError("Native layout is not compatible with a backend-only update. Use Repair integration.")
+    required = {PLIST, BOOT, SEAL, ACTIVE, CFG, INNER_CFG, UI}
+    records = {Path(x["path"]): x for x in json.loads(MANIFEST.read_text())}
+    if not required.issubset(records):
+        raise RuntimeError("Incomplete installation manifest. Use Repair integration.")
+    for target in required:
+        item = records[target]
+        valid = (item["original"], item["patched"]) if target in (ACTIVE, UI) else (item["patched"],)
+        if sha(target) not in valid:
+            raise RuntimeError("Steam files changed; use Repair integration.")
+    for file in ("client-handoff.txt", "ui-session.txt", "backend-mode",
+                 "steam_osx.original", "steam_osx.signed", "steamui.original", "steamui.patched"):
+        if sha(STATE / file) is None:
+            raise RuntimeError("Missing installation state: " + file)
+    run("/usr/bin/lipo", SOURCE, "-verify_arch", "x86_64")
+    with tempfile.TemporaryDirectory(prefix=".backend-update.", dir=STATE) as td:
+        staged = Path(td) / LIB.name
+        atomic_copy(SOURCE, staged)
+        run("/usr/bin/codesign", "--verify", "--strict", staged)
+        if sha(staged) != payload["sha256"]:
+            raise RuntimeError("Staged backend checksum mismatch.")
+        stopped()
+        if sha(LIB) != payload["sha256"]:
+            history = STATE / "backend-backups"
+            history.mkdir(exist_ok=True, mode=0o700)
+            backup = Path(tempfile.mkdtemp(prefix="previous.", dir=history)) / LIB.name
+            atomic_copy(LIB, backup)
+            atomic_copy(staged, LIB)
+            if sha(LIB) != payload["sha256"]:
+                atomic_copy(backup, LIB)
+                raise RuntimeError("Backend replacement checksum mismatch; previous library restored.")
+    print("INTEL_NATIVE_DEPLOYED_BUILD", payload["revision"])
+    print("INTEL_NATIVE_BACKEND_UPDATE_OK")
+    print("Steam files, UI patch, update settings and native-hook mode were not changed.")
+
 def set_backend_mode(enabled):
     stopped()
     if not MANIFEST.is_file():
@@ -412,7 +484,7 @@ def set_backend_mode(enabled):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("operation", choices=("install", "repair-pin-client", "repair-upstream", "restore", "status", "ui-only", "enable-backend"))
+    parser.add_argument("operation", choices=("install", "repair-pin-client", "repair-upstream", "restore", "status", "ui-only", "enable-backend", "update-backend"))
     args = parser.parse_args()
     if args.operation == "install":
         install()
@@ -422,6 +494,8 @@ def main():
         repair(runtime_ui=True)
     elif args.operation == "restore":
         restore()
+    elif args.operation == "update-backend":
+        update_backend()
     elif args.operation in ("ui-only", "enable-backend"):
         set_backend_mode(args.operation == "enable-backend")
     else:
