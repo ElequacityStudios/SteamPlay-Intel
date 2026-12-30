@@ -32,3 +32,7 @@ obligations before public distribution. Ad-hoc signing is not notarization.
 ## App updates
 
 The Installation tab derives its label from installed integration state and newer releases, not Steam connectivity. The updater only accepts a newer stable GitHub release with a versioned `vX.Y.Z` tag (or `X.Y.Z`) and an asset named `SteamPlay-Intel-X.Y.Z-intel.dmg` with a GitHub SHA-256 digest. The local `-intel-test.dmg` is intentionally not an automatic update asset. Test release selection offline using `python3 tests/test-app-update.py`. Test the full download, replacement, relaunch and integration installation using a published release only after approval. No release is published by the build scripts.
+
+## Experimental graphics update (0.1.11)
+
+The bundled runtime now includes DXMT v0.80's SHA-256-pinned builtin package (Direct3D 11 → Metal), using the existing Wine overlay search patch. The first automatic opt-in is ULTRAKILL (Steam AppID 1229490); other games retain WineD3D. Set a game's Steam launch options to `STEAMPLAY_INTEL_GRAPHICS=dxmt` to opt in manually or `STEAMPLAY_INTEL_GRAPHICS=wined3d` to restore the baseline. Do not use %command% for these native macOS launch options. Installers and progress queries do not use the overlay. GPU execution must be verified on Intel macOS; RDNA4 Hackintosh is not officially supported by DXMT. Do not publish this update until it has been tested.

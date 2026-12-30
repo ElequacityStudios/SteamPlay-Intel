@@ -160,7 +160,7 @@ def console_log(client):
 
 class Runner:
     def __init__(self, verb, args):
-        self.verb, self.args = verb, args
+        self.verb, self.args = verb, list(args)
         self.kind = task_type(verb, args)
         self.tool = Path(__file__).resolve().parent
         self.runtime = self.tool / "runtime"
@@ -178,6 +178,7 @@ class Runner:
         self.env.update(WINEPREFIX=str(self.prefix), WINEARCH="win64", WINELOADER=str(self.wine), WINESERVER=str(self.server))
         self.env["PATH"] = str(self.runtime / "bin") + os.pathsep + self.env.get("PATH", "/usr/bin:/bin")
         self.env.setdefault("CX_ACTIVE_GRAPHICS_BACKEND", "wined3d")
+        self.env.pop("WINEDLLPATH_PREPEND", None)
         self.env.setdefault("WINEMSYNC", "0")
         self.env.setdefault("WINEDEBUG", "err+all,fixme-all,+steamclient,+steam")
         self.appid = self.env.get("STEAM_COMPAT_APP_ID") or self.env.get("SteamAppId") or self.data.name
@@ -282,6 +283,48 @@ class Runner:
             atomic_text(stamp, expected)
             self.mark("PREFIX_STAGED")
 
+
+    def configure_graphics(self):
+        # macOS Steam passes launch options as trailing arguments. Only
+        # consume this one namespaced setting; never evaluate shell text.
+        requested = self.env.get("STEAMPLAY_INTEL_GRAPHICS", "auto")
+        remaining = []
+        for arg in self.args:
+            if arg.startswith("STEAMPLAY_INTEL_GRAPHICS="):
+                requested = arg.split("=", 1)[1]
+            else:
+                remaining.append(arg)
+        self.args = remaining
+        if requested not in ("auto", "dxmt", "wined3d"):
+            raise LaunchError("Invalid STEAMPLAY_INTEL_GRAPHICS (use auto, dxmt or wined3d)", 64)
+        # First experimental rollout: ULTRAKILL has a known D3D11 renderer.
+        # All other apps keep the tested baseline unless explicitly opted in.
+        backend = ("dxmt" if self.appid == "1229490" else "wined3d") if requested == "auto" else requested
+        if backend == "dxmt":
+            overlay = self.runtime / "lib/renderers/dxmt"
+            required = [overlay / arch / name for arch in ("x86_64-windows","i386-windows")
+                        for name in ("d3d11.dll","dxgi.dll","winemetal.dll")]
+            required += [overlay/"x86_64-unix/winemetal.so"]
+            if not all(p.is_file() for p in required):
+                if requested == "dxmt":
+                    raise LaunchError("DXMT is not installed; install the graphics-enabled app update", 66)
+                backend = "wined3d"
+                self.mark("GRAPHICS_FALLBACK=dxmt_missing")
+            else:
+                # The overlay is chosen only for games, never setup or
+                # maintenance. Existing prefixes may predate winemetal.
+                # Add the missing builtin without replacing existing DLLs.
+                for arch,folder in (("x86_64-windows","system32"),("i386-windows","syswow64")):
+                    src = self.runtime / "lib/wine" / arch / "winemetal.dll"
+                    dst = self.prefix / "drive_c/windows" / folder / "winemetal.dll"
+                    if not dst.exists():
+                        atomic_copy(src,dst)
+                    elif dst.is_symlink() or not dst.is_file():
+                        raise LaunchError("Unexpected winemetal prefix file")
+                self.env["WINEDLLPATH_PREPEND"] = str(overlay)
+        self.env["CX_ACTIVE_GRAPHICS_BACKEND"] = backend
+        self.mark("GRAPHICS_BACKEND=" + backend)
+
     def run(self):
         self.data.mkdir(parents=True, exist_ok=True)
         if self.data.is_symlink(): raise LaunchError("Unexpected compatibility data symlink")
@@ -328,6 +371,7 @@ class Runner:
                         self.mark("WAIT_FOR_PREFIX_IDLE")
                         rc = self.execute([self.server, "-w"], self.maintenance, timeout=180, stdout=self.log)
                         if rc: return rc
+                    self.configure_graphics()
                     self.mark("SHIM_LAUNCH")
                     rc = self.execute([self.wine, SHIM] + self.args)
                     self.mark("GAME_EXIT=" + str(rc))

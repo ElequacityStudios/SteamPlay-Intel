@@ -48,6 +48,13 @@ with open(os.environ["MOCK_EVENTS"],"a") as f:
     else:
         assert shim
         f.write("game-start\n")
+        if "--expect-dxmt" in args:
+            assert os.environ["CX_ACTIVE_GRAPHICS_BACKEND"] == "dxmt"
+            assert pathlib.Path(os.environ["WINEDLLPATH_PREPEND"]).is_dir()
+            assert not any(a.startswith("STEAMPLAY_INTEL_GRAPHICS=") for a in args)
+        else:
+            assert os.environ["CX_ACTIVE_GRAPHICS_BACKEND"] == "wined3d"
+            assert "WINEDLLPATH_PREPEND" not in os.environ
 if evaluator:
     if "--fail" in args: sys.exit(7)
     deadline=time.monotonic()+120
@@ -150,6 +157,18 @@ def check(runner):
             if hold.poll() is None: hold.kill(); hold.wait()
         assert events.read_text().splitlines().count("server -k")==1
         assert call("run",root/"game.exe").returncode==0
+        # Exercise the new game-only overlay without a real GPU or Wine.
+        overlay=runtime/"lib/renderers/dxmt"
+        for arch,folder in (("x86_64-windows","system32"),("i386-windows","syswow64")):
+            for name in ("d3d11.dll","dxgi.dll","winemetal.dll"):
+                p=overlay/arch/name; p.parent.mkdir(parents=True,exist_ok=True); p.write_bytes(b"mock")
+            p=runtime/"lib/wine"/arch/"winemetal.dll"; p.parent.mkdir(parents=True,exist_ok=True); p.write_bytes(b"mock")
+        p=overlay/"x86_64-unix/winemetal.so"; p.parent.mkdir(parents=True,exist_ok=True); p.write_bytes(b"mock")
+        dx=call("run",root/"game.exe","STEAMPLAY_INTEL_GRAPHICS=dxmt","--expect-dxmt")
+        assert dx.returncode==0,dx
+        assert (data/"pfx/drive_c/windows/system32/winemetal.dll").is_file()
+        assert call("run",root/"game.exe","STEAMPLAY_INTEL_GRAPHICS=wined3d").returncode==0
+        print("INTEL_RUNNER_GRAPHICS_SELECTION_OK")
         print("INTEL_RUNNER_NATIVE_PROCESS_RETIREMENT_OK")
         print("INTEL_RUNNER_CONCURRENT_INSTALLERS_OK")
         print("INTEL_RUNNER_PREFIX_REUSE_OK")
