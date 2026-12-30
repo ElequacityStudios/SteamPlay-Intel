@@ -71,6 +71,24 @@ if recent(log):
     # Only emit marker names, never full Steam log contents or account data.
     for marker in sorted(set(re.findall(r"INTEL_LIVE_[A-Z_]+", raw))):
         print("NATIVE_BACKEND_MARKER", marker)
+    # Use the latest process, not previous successful/failed trials.
+    lines = raw.splitlines()
+    starts = [i for i,line in enumerate(lines) if "INTEL_LIVE_LIBRARY_LOADED" in line]
+    if starts:
+        current = lines[starts[-1]:]
+        for marker in sorted(set(re.findall(r"INTEL_LIVE_[A-Z_]+", "\n".join(current)))):
+            print("NATIVE_CURRENT_SESSION", marker)
+        # Exact failure category (no path, address or raw Steam log).
+        for line in current:
+            if "webui:" in line:
+                if "no" in line and "job factory" in line:
+                    print("NATIVE_CURRENT_SESSION WEBUI_FACTORY_NOT_FOUND")
+                elif "not walkable" in line:
+                    print("NATIVE_CURRENT_SESSION WEBUI_ROUTE_TABLE_INVALID")
+                elif "refused to serve" in line:
+                    print("NATIVE_CURRENT_SESSION WEBUI_REGISTRATION_REJECTED")
+                elif "do not build their own messages" in line:
+                    print("NATIVE_CURRENT_SESSION WEBUI_MESSAGE_CONSTRUCTOR_INVALID")
 
 patterns = {
     "startup": r"Startup - updater built",

@@ -310,8 +310,8 @@ static uintptr_t vtable_from_factory(uintptr_t factory, int *slot_out, int *run_
     /* The x86 factory may call an allocator before its constructor; examine
        bounded direct callees, accepting only a uniquely shaped job vtable. */
     unsigned examined = 0;
-    for (size_t i = 0; i < n && examined < 12; ++i) {
-        uintptr_t ctor = call_target(&factory_ins[i], 0);
+    for (size_t i = 0; i <= n && examined < 13; ++i) {
+        uintptr_t ctor = i == 0 ? factory : call_target(&factory_ins[i-1], 0);
         if (!in_text(ctor)) continue;
         ++examined;
         cs_insn *ins = NULL;
