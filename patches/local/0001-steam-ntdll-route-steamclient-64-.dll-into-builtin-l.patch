@@ -131,7 +131,7 @@ index e1aea34..c4acbb0 100644
 +            HANDLE file;
 +
 +            wm->ldr.Flags |= LDR_DONT_RESOLVE_REFS;
-+            flags |= LDR_DONT_RESOLVE_REFS;
++            flags |= DONT_RESOLVE_DLL_REFERENCES;
 +
 +            NtProtectVirtualMemory( NtCurrentProcess(), &addr, &size, PAGE_READWRITE, &protect_old );
 +            memset( &attr, 0, sizeof(attr) );
