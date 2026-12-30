@@ -32,7 +32,7 @@ with open(os.environ["MOCK_EVENTS"],"a") as f:
     if shim: args = args[1:]
     evaluator = args[0].lower().endswith("iscriptevaluator.exe")
     if evaluator:
-        assert pathlib.Path.cwd() == pathlib.Path(os.environ["STEAM_COMPAT_CLIENT_INSTALL_PATH"])
+        assert pathlib.Path.cwd().samefile(os.environ["STEAM_COMPAT_CLIENT_INSTALL_PATH"])
         if "--get-current-step" in args:
             assert not shim
             f.write("poll\n")
@@ -68,13 +68,18 @@ def check(runner):
             path=tool/rel; path.parent.mkdir(parents=True,exist_ok=True); path.write_bytes(b"mock")
         client=root/"Steam Client"; (client/"legacycompat").mkdir(parents=True)
         (client/"steamclient.dylib").touch(); evaluator=client/"legacycompat/iscriptevaluator.exe"; evaluator.touch()
+        client_alias=root/"Client Alias"; client_alias.symlink_to(client.resolve(),target_is_directory=True)
         data=root/"compatdata/12345"; events=root/"events"; events.touch(); release=root/"release"
-        env=dict(os.environ,STEAM_COMPAT_DATA_PATH=str(data),STEAM_COMPAT_CLIENT_INSTALL_PATH=str(client),STEAM_COMPAT_APP_ID="12345",SteamAppId="12345",SteamGameId="12345",MOCK_EVENTS=str(events),MOCK_RELEASE=str(release))
+        env=dict(os.environ,STEAM_COMPAT_DATA_PATH=str(data),STEAM_COMPAT_CLIENT_INSTALL_PATH=str(client_alias),STEAM_COMPAT_APP_ID="12345",SteamAppId="12345",SteamGameId="12345",MOCK_EVENTS=str(events),MOCK_RELEASE=str(release))
         cmd=[sys.executable,str(tool/"run")]
         def call(*args): return subprocess.run(cmd+list(map(str,args)),env=env,capture_output=True,text=True,timeout=60)
         def until(text):
             deadline=time.monotonic()+60
             while text not in events.read_text():
+                if setup.poll() is not None:
+                    output, err = setup.communicate()
+                    log = data / "steamplay-intel-run.log"
+                    raise AssertionError(f"Installer exited {setup.returncode} before {text}: {output} {err}\n{log.read_text() if log.exists() else 'No runner log'}")
                 assert time.monotonic()<deadline, events.read_text()
                 time.sleep(.05)
         setup=subprocess.Popen(cmd+["run",str(evaluator),r"legacycompat\evaluatorscript_12345.vdf"],env=env,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
