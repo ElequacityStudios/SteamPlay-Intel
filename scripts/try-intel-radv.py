@@ -85,6 +85,38 @@ def probe():
     print("INTEL_RADV_NATIVE_PROBE_OK",flush=True)
     return loader
 
+def verified_download(url,sha):
+    # Keep the original pinned digest. A different download route is only
+    # a transport retry, never permission to trust a different binary.
+    name=url.rsplit("/",1)[1]
+    if name!="vkd3d-proton-3.2.tar.zst":
+        return deps.download(url,name,lambda p:bridge.digest(p)==sha)
+    expected_size=5739576
+    asset_api="https://api.github.com/repos/HansKristian-Work/vkd3d-proton/releases/assets/832664876"
+    deps.CACHE.mkdir(parents=True,exist_ok=True)
+    cached=deps.CACHE/name
+    def valid(p):
+        return p.is_file() and p.stat().st_size==expected_size and bridge.digest(p)==sha
+    if valid(cached): return cached
+    with tempfile.TemporaryDirectory(dir=deps.CACHE) as td:
+        part=Path(td)/name
+        for route,headers in ((url,[]),(url+"?download=1",[]),
+                              (asset_api,["-H","Accept: application/octet-stream"])):
+            part.unlink(missing_ok=True)
+            result=subprocess.run(["/usr/bin/curl","-fL","--proto","=https","--proto-redir","=https",
+                 "--connect-timeout","20","--max-time","120","-H","Cache-Control: no-cache",
+                 *headers,"--output",str(part),route])
+            if result.returncode or not part.is_file():
+                print("VKD3D download route failed:",route,flush=True)
+                continue
+            if valid(part):
+                os.replace(part,cached)
+                print("VKD3D_SHA256_VERIFIED",flush=True)
+                return cached
+            print("VKD3D_DOWNLOAD_MISMATCH bytes="+str(part.stat().st_size)+
+                  " actual="+bridge.digest(part)+" expected="+sha,flush=True)
+    raise RuntimeError("VKD3D download could not be verified using any official route; nothing installed.")
+
 def extract(archive,stage,names,temp):
     if archive.name.endswith(".zst"):
         zstd=shutil.which("zstd",path="/opt/local/bin:/usr/bin:/bin")
@@ -120,7 +152,7 @@ def main():
         stage=temp/"overlay"
         (stage/"x86_64-windows").mkdir(parents=True)
         for url,sha,names in PACKAGES:
-            archive=deps.download(url,url.rsplit("/",1)[1],lambda p,sha=sha:bridge.digest(p)==sha)
+            archive=verified_download(url,sha)
             extract(archive,stage,names,temp)
         (stage/"source.json").write_text(json.dumps({"loader":str(loader),"icd":str(ICD),
               "sources":[{"url":u,"sha256":s} for u,s,_ in PACKAGES]},indent=2)+"\n")
