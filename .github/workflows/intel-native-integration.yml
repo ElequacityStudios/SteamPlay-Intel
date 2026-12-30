@@ -108,4 +108,6 @@ jobs:
       - name: Read backend diagnostics
         if: always() && inputs.operation == 'status'
         shell: bash
-        run: python3 scripts/inspect-intel-live-trial.py
+        run: |
+          python3 scripts/inspect-intel-live-trial.py
+          python3 scripts/diagnose-intel-native.py

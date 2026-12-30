@@ -1,0 +1,119 @@
+#!/usr/bin/env python3
+"""Read-only, bounded diagnostics for the latest Steam bootstrap session."""
+import datetime
+import hashlib
+import json
+from pathlib import Path
+import plistlib
+import re
+import subprocess
+
+home = Path.home()
+steam = home / "Library/Application Support/Steam"
+sup = home / "Library/Application Support/SteamPlay-Intel"
+active = steam / "Steam.AppBundle/Steam/Contents/MacOS"
+state = sup / "native-install"
+manifest = state / "manifest.json"
+installed = manifest.stat().st_mtime if manifest.is_file() else 0
+print("NATIVE_INSTALL_TIME", datetime.datetime.fromtimestamp(installed).isoformat() if installed else "unknown")
+
+def recent(path):
+    if not path.is_file():
+        return False
+    return path.stat().st_mtime >= installed
+
+def digest(path):
+    if not path.is_file():
+        return "missing"
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+for label, path in (("bootstrap", Path("/Applications/Steam.app/Contents/MacOS/steam_osx")),
+                    ("client", active / "steam_osx")):
+    p = subprocess.run(["/usr/bin/codesign", "-dv", "--verbose=4", str(path)],
+                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    flags = re.search(r"flags=(0x[0-9a-fA-F]+)(?:\(([A-Za-z0-9_, -]*)\))?", p.stdout)
+    print("NATIVE_DISK_SIGNATURE", label, flags.group(0) if flags else "unknown",
+          "adhoc" if "Signature=adhoc" in p.stdout else "not-adhoc")
+
+plist = Path("/Applications/Steam.app/Contents/Info.plist")
+try:
+    with plist.open("rb") as f:
+        env = plistlib.load(f).get("LSEnvironment", {})
+    wanted = str(state / "libsteamplay-intel-live.dylib")
+    print("NATIVE_INSERT_DECLARED", env.get("DYLD_INSERT_LIBRARIES") == wanted)
+    print("NATIVE_RUNTIME_UI_DECLARED", env.get("STEAMPLAY_INTEL_RUNTIME_UI") == "1")
+except (OSError, ValueError, TypeError):
+    print("NATIVE_INSERT_DECLARED unknown")
+
+print("NATIVE_UI_ORIGINAL_ON_DISK",
+      digest(active / "steamui/chunk~5ad53110ba.js") ==
+      "507db07fded9662e992e7329aa06e4a1ae1a8d2f7c2b4ac98c5ee01831460e43")
+for label, cfg in (("outer", steam / "steam.cfg"), ("inner", active / "steam.cfg")):
+    settings = []
+    if cfg.is_file():
+        for line in cfg.read_text(errors="replace").splitlines():
+            key, sep, value = line.partition("=")
+            if sep and key.strip() == "BootStrapperInhibitUpdateOnLaunch":
+                settings.append(value.strip().lower() == "enable")
+    print("NATIVE_UPDATE_SETTING", label, "enabled" if settings and settings[-1] else "not-enabled",
+          "count", len(settings))
+
+log = sup / "live-trial/trial.log"
+print("NATIVE_BACKEND_LOG_FRESH", recent(log))
+if recent(log):
+    with log.open("rb") as f:
+        f.seek(max(0, log.stat().st_size - 1024*1024))
+        raw = f.read().decode(errors="replace")
+    # Only emit marker names, never full Steam log contents or account data.
+    for marker in sorted(set(re.findall(r"INTEL_LIVE_[A-Z_]+", raw))):
+        print("NATIVE_BACKEND_MARKER", marker)
+
+patterns = {
+    "startup": r"Startup - updater built",
+    "unclean-shutdown": r"didn't shutdown cleanly|did not shut down cleanly",
+    "check": r"Checking for (?:available )?updates?",
+    "manifest-request": r"Downloading manifest",
+    "download-skipped": r"Download skipped",
+    "nothing-to-do": r"Nothing to do",
+    "verifying": r"Verifying (?:installation|file sizes|all executable checksums)",
+    "verification-complete": r"Verification complete",
+    "verification-failure": r"verification failed|checksum mismatch|failed to verify|corrupt",
+    "download-package": r"Downloading (?:package|update)|Download progress",
+    "install-update": r"Installing (?:update|package)|Applying update|Extracting package",
+    "bootstrapper-not-updated": r"Not updating bootstrapper",
+    "relaunch": r"relaunch(?:ing|ed)|Restarting Steam",
+    "update-inhibited": r"update.{0,50}(?:inhibit|disabled|blocked)|(?:inhibit|disabled|blocked).{0,50}update",
+}
+logs = [steam / "logs/bootstrap_log.txt", steam / "bootstrap_log.txt",
+        active / "logs/bootstrap_log.txt", active / "bootstrap_log.txt"]
+seen = set()
+for p in logs:
+    if not p.is_file() or p.resolve() in seen:
+        continue
+    seen.add(p.resolve())
+    print("NATIVE_BOOTSTRAP_LOG", p.name, "fresh" if recent(p) else "stale")
+    if not recent(p):
+        continue
+    with p.open("rb") as f:
+        f.seek(max(0, p.stat().st_size - 1024*1024))
+        raw = f.read().decode(errors="replace")
+    lines = raw.splitlines()
+    # Restrict to the latest startup, rather than reporting previous failed tests.
+    starts = [i for i, line in enumerate(lines) if "Startup - updater built" in line]
+    if starts:
+        lines = lines[starts[-1]:]
+    for line in lines[-500:]:
+        found = [k for k, pattern in patterns.items() if re.search(pattern, line, re.I)]
+        if not found:
+            continue
+        stamp = re.search(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d", line)
+        print("NATIVE_BOOTSTRAP_EVENT", stamp.group(0) if stamp else "", ",".join(found))
+        versions = re.search(r"version (\d{8,12}), installed version (\d{8,12})", line)
+        if versions:
+            print("NATIVE_BOOTSTRAP_VERSIONS", *versions.groups())
+if not seen:
+    print("NATIVE_BOOTSTRAP_LOG_NOT_FOUND")
