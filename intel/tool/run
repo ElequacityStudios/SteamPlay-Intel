@@ -181,6 +181,7 @@ class Runner:
         self.env.setdefault("CX_ACTIVE_GRAPHICS_BACKEND", "wined3d")
         self.env.pop("WINEDLLPATH_PREPEND", None)
         self.graphics_journal = self.data / ".steamplay-intel-renderer-active"
+        self.graphics_backend = None
         self.env.setdefault("WINEMSYNC", "0")
         self.env.setdefault("WINEDEBUG", "err+all,fixme-all,+steamclient,+steam")
         self.appid = self.env.get("STEAM_COMPAT_APP_ID") or self.env.get("SteamAppId") or self.data.name
@@ -409,9 +410,27 @@ class Runner:
         self.env["WINEDEBUG"] += ",+loaddll"
         self.env.setdefault("DXVK_SHADER_CACHE_PATH",str(cache))
         if backend=="d9vk":
-            self.env.setdefault("DXVK_STATE_CACHE_PATH",str(cache))
-            self.env.setdefault("DXVK_ASYNC","1")
+            # The legacy PE code uses Win32 file APIs. Convert the existing
+            # cache path explicitly, preserving previously generated files.
+            with tempfile.TemporaryFile() as output:
+                rc=self.execute([self.wine,"winepath","-w",cache],self.maintenance,timeout=30,stdout=output)
+                output.seek(0)
+                win_cache=output.read().decode(errors="replace").strip()
+            if rc or not re.fullmatch(r"[A-Za-z]:\\[^\r\n]+",win_cache):
+                raise LaunchError("Could not resolve D9VK cache directory in Wine",66)
+            config=cache/"steamplay-intel-d9vk.conf"
+            if config.is_symlink(): raise LaunchError("Unexpected D9VK config symlink")
+            if not config.exists():
+                atomic_text(config,"dxvk.enableAsync = True\ndxvk.enableStateCache = True\ndxvk.numAsyncThreads = 4\ndxvk.numCompilerThreads = 4\n")
+            self.env.update(DXVK_STATE_CACHE_PATH=win_cache,DXVK_LOG_PATH=win_cache,
+                            DXVK_STATE_CACHE="1",DXVK_ASYNC="1",
+                            DXVK_CONFIG_FILE=win_cache.rstrip("\\")+"\\steamplay-intel-d9vk.conf")
+            # Full DLL tracing and verbose shim tracing are unnecessary
+            # in this known working D3D9 path, and can perturb frame times.
+            self.env["WINEDEBUG"]="err+all,fixme-all"
             self.mark("D9VK_TEST=v1.10.3-20250511")
+            self.mark("D9VK_CACHE_CONFIGURED")
+            self.mark("D9VK_CACHE_FILES_BEFORE="+str(len(list(cache.glob("*.dxvk-cache")))))
         self.env.setdefault("VKD3D_SHADER_CACHE_PATH",str(cache))
         self.mark("METALVULKAN=v14.1")
 
@@ -454,11 +473,37 @@ class Runner:
                     elif dst.is_symlink() or not dst.is_file():
                         raise LaunchError("Unexpected winemetal prefix file")
                 self.env["WINEDLLPATH_PREPEND"] = str(overlay)
+        self.graphics_backend = backend
         if backend in ("dxvk","vkd3d","d9vk"):
             self.stage_metalvulkan(backend)
         else:
             self.env["CX_ACTIVE_GRAPHICS_BACKEND"] = backend
         self.mark("GRAPHICS_BACKEND=" + backend)
+
+    def finish_d9vk_session(self):
+        """Own only this prefix, while the exclusive game lock is held.
+        Wait for compiler/cache writers and services before restoring DLLs.
+        If shutdown stalls, stop just this prefix's wineserver. Never pkill Wine.
+        """
+        def server_call(args, timeout):
+            try:
+                return subprocess.run([str(self.server)]+args,env=self.maintenance,
+                                      stdout=self.log,stderr=self.log,timeout=timeout).returncode
+            except (OSError,subprocess.TimeoutExpired):
+                return None
+        self.mark("D9VK_SHUTDOWN_BEGIN")
+        if not CANCELLED and server_call(["-w"],8)==0:
+            self.mark("D9VK_SHUTDOWN_GRACEFUL")
+        else:
+            self.mark("D9VK_SHUTDOWN_PREFIX_STOP")
+            server_call(["-k"],15)
+            if server_call(["-w"],15)!=0:
+                # The journal must survive until no process can use the DLLs.
+                self.mark("D9VK_SHUTDOWN_INCOMPLETE")
+                raise LaunchError("D9VK prefix still active; graphics backups retained",75)
+            self.mark("D9VK_SHUTDOWN_COMPLETE")
+        cache=self.data/"graphics-cache/d9vk-test"
+        self.mark("D9VK_CACHE_FILES_AFTER="+str(len(list(cache.glob("*.dxvk-cache")))))
 
     def run(self):
         self.data.mkdir(parents=True, exist_ok=True)
@@ -515,7 +560,9 @@ class Runner:
                     # Only Steam Stop/cancellation of an exclusive game owns
                     # the right to stop the server. Normal setup/game exits
                     # must not kill sibling Wine processes or services.
-                    if CANCELLED:
+                    if self.graphics_backend=="d9vk" and self.graphics_journal.is_dir():
+                        self.finish_d9vk_session()
+                    elif CANCELLED:
                         try: subprocess.run([str(self.server), "-k"], env=self.maintenance, stdout=self.log, stderr=self.log, timeout=15)
                         except (OSError, subprocess.TimeoutExpired): pass
                         self.mark("GAME_CANCEL_CLEANUP")

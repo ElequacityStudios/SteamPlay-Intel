@@ -21,6 +21,12 @@ prefix = pathlib.Path(os.environ["WINEPREFIX"])
 with open(os.environ["MOCK_EVENTS"],"a") as f:
     if name == "wineserver":
         f.write("server " + " ".join(args) + "\n")
+        f.flush()
+        blocked=prefix/"mock-d9vk-active"
+        if args==["-k"]: blocked.unlink(missing_ok=True)
+        if args==["-w"] and blocked.exists():
+            # Simulate the remaining game/driver process until prefix stop.
+            time.sleep(120)
         sys.exit(0)
     if args[0] == "wineboot":
         f.write("boot\n")
@@ -33,7 +39,9 @@ with open(os.environ["MOCK_EVENTS"],"a") as f:
             start_new_session=True)
         sys.exit(0)
     if args[0] == "winepath":
-        print("converted-path")
+        if "d9vk-test" in args[-1]:
+            print("Z:"+args[-1].replace("/","\\"))
+        else: print("converted-path")
         sys.exit(0)
     shim = args[0].lower().endswith("steam.exe")
     if shim: args = args[1:]
@@ -60,6 +68,11 @@ with open(os.environ["MOCK_EVENTS"],"a") as f:
             assert (prefix/"drive_c/windows/syswow64/d3d9.dll").read_bytes()==b"legacy-d3d9"
             assert (prefix/"drive_c/windows/system32/dxgi.dll").read_bytes()==b"wine-original"
             assert "d9vk-test" in os.environ["DXVK_STATE_CACHE_PATH"]
+            assert os.environ["DXVK_STATE_CACHE_PATH"].startswith("Z:\\")
+            assert os.environ["DXVK_STATE_CACHE"]=="1"
+            assert os.environ["DXVK_ASYNC"]=="1"
+            assert os.environ["DXVK_CONFIG_FILE"].endswith("\\steamplay-intel-d9vk.conf")
+            if "--stuck-exit" in args: (prefix/"mock-d9vk-active").touch()
         elif "--expect-dxvk" in args or "--expect-vkd3d" in args:
             assert os.environ["CX_ACTIVE_GRAPHICS_BACKEND"]=="wined3d"
             assert os.environ["CX_LIBVULKAN"].endswith("metalvulkan.so")
@@ -215,7 +228,16 @@ def check(runner):
         assert legacy.returncode==0,legacy
         assert (data/"pfx/drive_c/windows/syswow64/d3d9.dll").read_bytes()==b"wine-original"
         assert not (data/".steamplay-intel-renderer-active").exists()
+        config=data/"graphics-cache/d9vk-test/steamplay-intel-d9vk.conf"
+        assert "dxvk.numAsyncThreads = 4" in config.read_text()
+        assert "D9VK_SHUTDOWN_GRACEFUL" in (data/"steamplay-intel-run.log").read_text()
+        stuck=call("run",root/"game.exe","STEAMPLAY_INTEL_GRAPHICS=d9vk","--expect-d9vk","--stuck-exit")
+        assert stuck.returncode==0,stuck
+        assert not (data/"pfx/mock-d9vk-active").exists()
+        assert "D9VK_SHUTDOWN_COMPLETE" in (data/"steamplay-intel-run.log").read_text()
+        assert not (data/".steamplay-intel-renderer-active").exists()
         print("INTEL_D9VK_TEST_RESTORE_OK")
+        print("INTEL_D9VK_PREFIX_SHUTDOWN_OK")
         failed=call("run",root/"game.exe","STEAMPLAY_INTEL_GRAPHICS=vkd3d","--expect-vkd3d","--game-fail")
         assert failed.returncode==19,failed
         assert (data/"pfx/drive_c/windows/system32/d3d12.dll").read_bytes()==b"wine-original"
