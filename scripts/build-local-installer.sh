@@ -64,6 +64,8 @@ clang -arch x86_64 -O2 -Iintel tests/intel-default-tool.c -o "$work/default-tool
 "$work/default-tool-fixture"
 clang -arch x86_64 -O2 -Iintel tests/intel-startup-refresh.c -o "$work/startup-refresh-fixture"
 "$work/startup-refresh-fixture"
+clang -arch x86_64 -O2 -Iintel tests/intel-insert-filter.c -o "$work/insert-filter-fixture"
+"$work/insert-filter-fixture"
 python3 scripts/test-current-intel-ui.py
 python3 tests/test-app-update.py
 echo "Building native SwiftUI installer..."

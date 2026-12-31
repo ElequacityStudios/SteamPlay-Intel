@@ -49,6 +49,7 @@ int np_ui_transform(unsigned char *raw, size_t size) {
 #ifndef NP_UI_TRANSFORM_ONLY
 #include <stdatomic.h>
 #include "backend-mode.h"
+#include "insert-filter.h"
 #include <stdarg.h>
 #include <unistd.h>
 #include <fcntl.h>
@@ -197,19 +198,9 @@ static int keep_insert(const char *path) {
 static int clean_env(const char *path,char *const envp[],char ***out) {
     *out=NULL;
     if (!runtime_enabled() || keep_insert(path) || !envp) return 0;
-    size_t count=0;int found=0;
-    while(envp[count]) {
-        if(!strncmp(envp[count],"DYLD_INSERT_LIBRARIES=",22)) found=1;
-        ++count;
-    }
-    if(!found) return 0;
-    char **clean=calloc(count+1,sizeof(char *));
-    if(!clean) return ENOMEM;
-    size_t j=0;
-    for(size_t i=0;i<count;++i)
-        if(strncmp(envp[i],"DYLD_INSERT_LIBRARIES=",22)) clean[j++]=envp[i];
-    *out=clean;
-    return 0;
+    char own[PATH_MAX];
+    if (!np_own_insert_path(own,sizeof(own))) return 0;
+    return np_filter_child_env(envp,own,out);
 }
 extern int np_startup_before_exec(const char *);
 extern void np_startup_restore(const char *);

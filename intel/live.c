@@ -25,6 +25,7 @@
 #include <sys/stat.h>
 #include <time.h>
 #include "startup-refresh.h"
+#include "insert-filter.h"
 
 #ifndef NP_BUILD_REVISION
 #define NP_BUILD_REVISION "unversioned"
@@ -513,7 +514,7 @@ static void start_trial(void) {
     const char *session_ui=getenv("STEAMPLAY_INTEL_SESSION_UI");
     if (runtime_ui && !strcmp(runtime_ui,"1") && np_backend_enabled() && !(session_ui && !strcmp(session_ui,"1"))) {
         NP_LOG("INTEL_LIVE_SELECTIVE_CHILD_INSERT");
-    } else if (unsetenv("DYLD_INSERT_LIBRARIES") != 0) {
+    } else if (np_remove_own_insert() != 0) {
         NP_ERR("INTEL_LIVE_CHILD_ENV_CLEANUP_FAILED");
         return;
     }
