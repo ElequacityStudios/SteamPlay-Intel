@@ -47,8 +47,15 @@ def ensure_capstone():
     except ImportError:
         pass
     target = STATE / "venv"
-    venv.EnvBuilder(with_pip=True).create(target)
     python = target / "bin/python"
+    if python.is_file() and Path(sys.prefix) != target:
+        check = subprocess.run([str(python), "-c",
+                                "import capstone; assert capstone.__version__ == '5.0.6'"],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if check.returncode == 0:
+            os.execv(str(python), [str(python), *sys.argv])
+    if not python.is_file():
+        venv.EnvBuilder(with_pip=True).create(target)
     run(python, "-m", "pip", "install", "--disable-pip-version-check",
         "--only-binary=:all:", "capstone==5.0.6")
     os.execv(str(python), [str(python), *sys.argv])
@@ -322,7 +329,8 @@ def steam_stopped():
 
 def verify_valve(path):
     """Read-only signature verification; never sign a Valve executable."""
-    requirement = 'anchor apple generic and certificate leaf[subject.OU] = "MXGJJ98X76"'
+    # codesign interprets a bare requirement string as a filename; "=" marks literal source.
+    requirement = '=anchor apple generic and certificate leaf[subject.OU] = "MXGJJ98X76"'
     command = ["/usr/bin/codesign", "--verify", "--strict", "-R", requirement]
     result = subprocess.run([*command, str(path)], text=True, capture_output=True)
     if result.returncode:
@@ -410,7 +418,7 @@ def main():
         raise RuntimeError("An older signing trial must be restored first.")
     verify_valve(OUTER)
     verify_valve(ACTIVE)
-    result = run("/usr/bin/codesign", "-d", "--entitlements", ":-", ACTIVE,
+    result = run("/usr/bin/codesign", "-d", "--xml", "--entitlements", "-", ACTIVE,
                  capture_output=True)
     ent = result.stdout
     if not ent:
