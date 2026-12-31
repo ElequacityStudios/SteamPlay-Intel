@@ -410,11 +410,77 @@ def prepare_native_selector(data, symbol):
                     break
             if len(candidates)>=192:
                 break
+    # A missing route is also a usable dispatch-thread rendezvous, provided
+    # the lookup has already returned -1 and no live route entry is held.
+    # Prove the two branches from the lookup-result comparison, then accept
+    # only calls exclusive to the miss branch. Do not register while inside
+    # the lookup itself or while an existing entry may be in use.
+    miss_paths=0
     if not candidates:
-        raise RuntimeError("No supported pre-dispatch import in audited call graph; no selector trial installed.")
+        index=next(i for i,row in enumerate(instructions) if row.address==lookup[0])
+        by_address={row.address:i for i,row in enumerate(instructions)}
+        def reachable(entry):
+            seen=set()
+            todo=[entry]
+            while todo:
+                pc=todo.pop()
+                if pc in seen or pc not in by_address:
+                    continue
+                seen.add(pc)
+                row=instructions[by_address[pc]]
+                op=row.mnemonic
+                if op.startswith("ret") or op in ("ud2","int3"):
+                    continue
+                next_pc=row.address+row.size
+                if op.startswith("j"):
+                    if len(row.operands)==1 and row.operands[0].type==X86_OP_IMM:
+                        todo.append(row.operands[0].imm)
+                    if op!="jmp":
+                        todo.append(next_pc)
+                else:
+                    todo.append(next_pc)
+            return seen
+        for i in range(index+1,min(index+5,len(instructions)-1)):
+            check,branch=instructions[i:i+2]
+            # Require EAX to still be the lookup result. Only harmless
+            # register copies and NOPs may precede the comparison.
+            prefix=instructions[index+1:i]
+            if any(row.mnemonic!="nop" for row in prefix):
+                continue
+            if (check.mnemonic!="cmp" or len(check.operands)!=2 or
+                check.op_str not in ("eax, -1","eax, 0xffffffff") or
+                branch.mnemonic not in ("je","jz","jne","jnz") or
+                len(branch.operands)!=1 or branch.operands[0].type!=X86_OP_IMM):
+                continue
+            taken,fallthrough=branch.operands[0].imm,branch.address+branch.size
+            miss,hit=(taken,fallthrough) if branch.mnemonic in ("je","jz") else (fallthrough,taken)
+            exclusive=reachable(miss)-reachable(hit)
+            # If the miss path loops into the registry lookup again, refuse.
+            if lookup[0] in reachable(miss):
+                continue
+            for row in instructions:
+                if row.address not in exclusive or row.address<=lookup[0]:
+                    continue
+                imported=imports.get(target(row))
+                if imported in kinds:
+                    candidates.add((kinds[imported],(row.address+row.size-base,)))
+            miss_paths=len(candidates)
+            if candidates:
+                print("INTEL_SELECTOR_MISSING_ROUTE_PATH",hex(miss-base),
+                      "direct_imports",miss_paths,flush=True)
+                break
+    if not candidates:
+        print("INTEL_SELECTOR_DISPATCH_AUDIT_BEGIN",flush=True)
+        for row in instructions:
+            address=target(row)
+            name=imports.get(address,"") if address is not None else ""
+            print(hex(row.address-base),row.mnemonic,row.op_str,name,flush=True)
+        print("INTEL_SELECTOR_DISPATCH_AUDIT_END",flush=True)
+        raise RuntimeError("No supported pre-lookup or exclusive missing-route import; selector not installed.")
     candidates=sorted(candidates,key=lambda x:(len(x[1]),x[0],x[1]))
     print("INTEL_SELECTOR_TRIGGER_CANDIDATES",len(candidates),
-          "dispatch_paths",direct_or_helper,"caller_paths",len(candidates)-direct_or_helper,flush=True)
+          "dispatch_paths",direct_or_helper,"caller_paths",len(candidates)-direct_or_helper-miss_paths,
+          "missing_route_paths",miss_paths,flush=True)
     # Reuse the original audit's exact SHA-256 fingerprints, not guesses.
     profiles = {
         "mapping_get":(0x681d78,"36aaef8b61fad6ae60690a11e2674f8dfe1344452b15a4b4931fad5b8f87fccf"),
@@ -675,7 +741,8 @@ def main():
             selector_provider = prepare_native_selector(data, symbol)
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
             print("INTEL_SELECTOR_PREFLIGHT_UNAVAILABLE:", error, flush=True)
-            print("Continuing with the working compatibility backend; selector unchanged.", flush=True)
+            raise RuntimeError("Selector preflight stopped before launching Steam. "
+                               "Use the normal launcher without --native-selector for the working backend.") from error
     (STATE / "preserve-profile.h").write_text(header)
     lib = STATE / "libsteamplay-intel-preserve.dylib"
     candidate = STATE / ".libsteamplay-intel-preserve.dylib"
