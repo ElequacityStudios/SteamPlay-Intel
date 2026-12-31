@@ -13,6 +13,8 @@ import importlib.util
 import os
 from pathlib import Path
 import platform
+import shutil
+import tempfile
 import struct
 import subprocess
 import sys
@@ -328,24 +330,24 @@ def steam_stopped():
 
 
 def verify_valve(path):
-    """Read-only signature verification; never sign a Valve executable."""
-    # codesign interprets a bare requirement string as a filename; "=" marks literal source.
+    """Verify Valve's certificate and executable bytes without altering Steam."""
     requirement = '=anchor apple generic and certificate leaf[subject.OU] = "MXGJJ98X76"'
     command = ["/usr/bin/codesign", "--verify", "--strict", "-R", requirement]
-    result = subprocess.run([*command, str(path)], text=True, capture_output=True)
-    if result.returncode:
-        # Steam's downloaded inner executable is not a conventional .app.
-        # Its resource envelope may be unavailable to standalone codesign.
-        # Verify the executable signature and Valve certificate independently,
-        # only for this known resource-envelope error on the active executable.
-        if (path == ACTIVE and
-                "code has no resources but signature indicates they must be present"
-                in result.stderr):
-            run(*command, "--ignore-resources", path)
-            print("INTEL_PRESERVE_EXECUTABLE_SIGNATURE_VERIFIED (resource envelope not checked)",
-                  flush=True)
-        else:
-            raise RuntimeError("Valve signature verification failed: " + result.stderr.strip())
+    if path == ACTIVE:
+        # The downloaded client has a nonstandard bundle layout and may carry
+        # Finder metadata. Verify a fresh copy of the exact signed bytes, not
+        # the surrounding resource envelope or the original filesystem metadata.
+        with tempfile.TemporaryDirectory(prefix="verify-steam-", dir=STATE) as folder:
+            copy = Path(folder) / "steam_osx"
+            with path.open("rb") as source, copy.open("xb") as destination:
+                shutil.copyfileobj(source, destination)
+            if path.read_bytes() != copy.read_bytes():
+                raise RuntimeError("Steam executable changed during verification.")
+            run(*command, "--ignore-resources", copy)
+        print("INTEL_PRESERVE_EXECUTABLE_SIGNATURE_VERIFIED (resource envelope not checked)",
+              flush=True)
+    else:
+        run(*command, path)
     result = subprocess.run(["/usr/bin/codesign", "-dv", "--verbose=4", str(path)],
                             check=True, text=True, capture_output=True)
     metadata = result.stdout + result.stderr
@@ -420,16 +422,18 @@ def main():
     verify_valve(ACTIVE)
     result = run("/usr/bin/codesign", "-d", "--xml", "--entitlements", "-", ACTIVE,
                  capture_output=True)
-    ent = result.stdout
-    if not ent:
-        # Some codesign versions emit the entitlement plist on stderr.
-        start = result.stderr.find(b"<?xml")
-        if start >= 0:
-            end = result.stderr.find(b"</plist>", start)
-            if end >= 0:
-                ent = result.stderr[start:end+len(b"</plist>")]
     import plistlib
-    if plistlib.loads(ent).get("com.apple.developer.hid.virtual.device") is not True:
+    entitlements = {}
+    for output in (result.stdout, result.stderr):
+        start = output.find(b"<?xml")
+        end = output.find(b"</plist>", start) if start >= 0 else -1
+        if end >= 0:
+            entitlements = plistlib.loads(output[start:end+len(b"</plist>")])
+            break
+        if output.startswith(b"bplist00"):
+            entitlements = plistlib.loads(output)
+            break
+    if entitlements.get("com.apple.developer.hid.virtual.device") is not True:
         raise RuntimeError("Original Steam lacks its expected virtual HID entitlement.")
     env = dict(os.environ)
     env.pop("STEAMPLAY_INTEL_PROBE_ONLY", None)
