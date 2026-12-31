@@ -146,6 +146,25 @@ def install(resources):
         staged=Path(td)/"tool"
         shutil.copytree(source,staged,symlinks=True)
         verify(staged,manifest)
+        # Local experimental overlays are not part of the signed payload.
+        # Preserve only the explicitly named local directories from an owned
+        # tool. Keep their source records and do not follow external links.
+        if TOOL.is_dir():
+            for leaf in ("d9vk-test","radv-test"):
+                rel=Path("runtime/lib/renderers")/leaf
+                local=TOOL/rel
+                if not local.exists(): continue
+                if local.is_symlink() or not local.is_dir() or not (local/"source.json").is_file():
+                    raise RuntimeError("Unexpected local renderer layout: "+leaf)
+                records=inventory(local)
+                if any("link" in item for item in records.values()):
+                    raise RuntimeError("Unexpected local renderer symlink: "+leaf)
+                if (staged/rel).exists():
+                    raise RuntimeError("Packaged runtime unexpectedly contains local renderer: "+leaf)
+                shutil.copytree(local,staged/rel)
+                if inventory(staged/rel)!=records:
+                    raise RuntimeError("Local renderer copy mismatch: "+leaf)
+                print("INTEL_LOCAL_RENDERER_PRESERVED",leaf)
         # Preserve the old tool outside Steam's compatibility scan directory.
         # Steam's game prefixes live elsewhere and are never copied/deleted.
         previous=None

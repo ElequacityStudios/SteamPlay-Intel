@@ -176,40 +176,59 @@ def verify_current_profile():
             raise RuntimeError("Steam client build changed. Regenerate Intel backend before installing; no new files changed.")
     print("INTEL_NATIVE_PROFILE_STILL_MATCHES")
 
+def compatibility_ui_bytes(raw):
+    """Match the same semantic gate sites across minifier renames.
+    Require all four sites, one shared predicate, and the original getter.
+    No unrestricted substitution of a minified identifier.
+    """
+    import re
+    ident=rb"[A-Za-z_$][A-Za-z0-9_$]*"
+    gate=rb"(?P<gate>"+ident+rb"\(\))"
+    app=re.compile(gate+rb"&&"+ident+rb"\.push\(\{title:"+ident+
+                   rb"\(\x60#AppProperties_CompatibilityPage\x60\),route:"+ident+
+                   rb"\.AppProperties\.Compatibility\(\)")
+    settings=re.compile(rb"Compatibility:\{visible:"+ident+rb"&&"+gate+
+                        rb",title:"+ident+rb"\(\x60#Settings_Page_Compatibility\x60\)")
+    section=re.compile(rb"function "+ident+rb"\("+ident+rb"\)\{return "+gate+
+                       rb"\?\(0,"+ident+rb"\.jsxs\)\("+ident+
+                       rb",\{label:"+ident+rb"\(\x60#Settings_SteamPlay_SteamPlay\x60\)")
+    groups=[list(p.finditer(raw)) for p in (app,settings,section)]
+    counts=tuple(map(len,groups))
+    sites=[m for group in groups for m in group]
+    if counts!=(2,1,1) or len({m.group("gate") for m in sites})!=1:
+        print("INTEL_UI_GATE_COUNTS",*counts)
+        raise RuntimeError("SteamUI compatibility layout changed; no new patch applied. Run scripts/intel-ui-visibility.py audit.")
+    if raw.count(b"get is_invalid_os_type(){return this.most_available_per_client_data.is_invalid_os_type}")!=1:
+        raise RuntimeError("SteamUI library getter changed; no new patch applied.")
+    result=raw
+    for m in sorted(sites,key=lambda m:m.start("gate"),reverse=True):
+        a,b=m.span("gate")
+        result=result[:a]+b"true"+result[b:]
+    return result
+
 def ui_repair_bytes():
-    """Recreate only the exact previously audited UI asset."""
-    expected = "507db07fded9662e992e7329aa06e4a1ae1a8d2f7c2b4ac98c5ee01831460e43"
-    current = sha(UI)
-    manifest = UI_STATE / "manifest.json"
-    if not manifest.is_file():
-        raise RuntimeError("Previous UI audit backup missing; run UI audit first.")
-    records = [item for item in json.loads(manifest.read_text())
-               if Path(item["path"]) == UI and item["original_sha"] == expected]
-    if len(records) != 1:
-        raise RuntimeError("Previously audited UI asset cannot be verified.")
-    item = records[0]
-    original = UI_STATE / item["backup"]
-    if sha(original) != expected:
-        raise RuntimeError("UI backup checksum mismatch.")
-    if current == item["patched_sha"]:
-        print("INTEL_NATIVE_UI_ALREADY_PATCHED")
-        return None
-    if current != expected:
-        raise RuntimeError("SteamUI build changed; run the UI audit rather than overwriting the new asset.")
-    raw = original.read_bytes()
-    anchors = [
-        (b"gt()&&o.push({title:A(" + b"\x60#AppProperties_CompatibilityPage\x60),route:Z.AppProperties.Compatibility()", 2),
-        (b"Compatibility:{visible:t&&gt(),title:A(" + b"\x60#Settings_Page_Compatibility\x60)", 1),
-        (b"function wAr(e){return gt()?(0,Y.jsxs)(Ja,{label:A(" + b"\x60#Settings_SteamPlay_SteamPlay\x60)", 1),
-    ]
-    patched = raw
-    for anchor, count in anchors:
-        if patched.count(anchor) != count:
-            raise RuntimeError("Unexpected UI gate count.")
-        patched = patched.replace(anchor, anchor.replace(b"gt()", b"true", 1))
-    if hashlib.sha256(patched).hexdigest() != item["patched_sha"]:
-        raise RuntimeError("Recreated UI differs from the previously tested patch.")
-    return patched
+    """Stage a fresh transformation of Valve's current, unmodified asset.
+    The existing backend uses this one fixed chunk name. Fail closed if
+    Valve moved it or changed the structure beyond the audited patterns.
+    """
+    raw=UI.read_bytes() if sha(UI) is not None else None
+    if raw is None:
+        raise RuntimeError("SteamUI asset moved; backend rebuild required.")
+    # Only the historical standalone UI trial may have left its intermediate
+    # patch on disk. Recognize it by checksum, not by heuristic unpatching.
+    manifest=UI_STATE/"manifest.json"
+    if manifest.is_file():
+        for item in json.loads(manifest.read_text()):
+            if Path(item["path"])!=UI: continue
+            if hashlib.sha256(raw).hexdigest()==item["patched_sha"]:
+                original=UI_STATE/item["backup"]
+                if sha(original)!=item["original_sha"]:
+                    raise RuntimeError("Historical UI backup checksum mismatch.")
+                compatibility_ui_bytes(original.read_bytes())
+                return None
+    result=compatibility_ui_bytes(raw)
+    print("INTEL_NATIVE_UI_CURRENT_ASSET_VERIFIED",UI.name,hashlib.sha256(raw).hexdigest())
+    return result
 
 def library_ui_bytes(raw):
     """Match NotProton's macOS OS-type getter override on the audited asset.
@@ -255,7 +274,8 @@ def repair(runtime_ui=False):
         restore(archive_changed=True)
     elif STATE.exists():
         raise RuntimeError("Incomplete native-install state; backups preserved.")
-    ui_repair_bytes()
+    prepared=ui_repair_bytes()
+    if runtime_ui and prepared is not None: library_ui_bytes(prepared)
     install(pin=True, runtime_ui=runtime_ui)
 
 def install(pin=False, runtime_ui=False):
@@ -339,18 +359,18 @@ def install(pin=False, runtime_ui=False):
                 # Stage the known-good UI transformation for use only after the
                 # native bootstrapper hands off. Keep the original in place
                 # between sessions and before any update verification.
-                records = json.loads((UI_STATE / "manifest.json").read_text())
-                item = next(x for x in records if Path(x["path"]) == UI)
-                original_ui = UI_STATE / item["backup"]
-                if sha(original_ui) != item["original_sha"]:
-                    raise RuntimeError("UI original backup mismatch.")
                 if ui_bytes is None:
-                    if sha(UI) != item["patched_sha"]:
-                        raise RuntimeError("SteamUI changed during staging.")
-                    atomic_copy(original_ui, UI)
-                    ui_bytes = ui_repair_bytes()
-                if ui_bytes is None or hashlib.sha256(ui_bytes).hexdigest() != item["patched_sha"]:
-                    raise RuntimeError("UI patch verification failed.")
+                    records=json.loads((UI_STATE/"manifest.json").read_text())
+                    item=next(x for x in records if Path(x["path"])==UI)
+                    original_ui=UI_STATE/item["backup"]
+                    if sha(original_ui)!=item["original_sha"] or sha(UI)!=item["patched_sha"]:
+                        raise RuntimeError("Historical UI trial changed during staging.")
+                    atomic_copy(original_ui,UI)
+                    ui_bytes=ui_repair_bytes()
+                # Re-run against actual on-disk bytes before staging. The
+                # transaction records both current hashes for the C handoff.
+                if ui_bytes is None or compatibility_ui_bytes(UI.read_bytes())!=ui_bytes:
+                    raise RuntimeError("SteamUI changed during staging.")
                 staged_ui = tmp / UI.name
                 staged_ui.write_bytes(library_ui_bytes(ui_bytes))
                 os.chmod(staged_ui, stat.S_IMODE(UI.stat().st_mode))
