@@ -608,12 +608,21 @@ def main():
     lib = STATE / "libsteamplay-intel-preserve.dylib"
     candidate = STATE / ".libsteamplay-intel-preserve.dylib"
     provider = comparison_provider(symbol) if symbol == "_V_strnicmp" else None
-    run("/usr/bin/clang", "-arch", "x86_64", "-dynamiclib", "-O2",
-        "-Wl,-headerpad_max_install_names", "-I", ROOT / "intel", "-I", STATE,
-        "-framework", "Security", "-framework", "CoreFoundation",
-        *(["-DNP_ENABLE_SELECTOR", ROOT / "intel/preserve-selector.c"] if selector_provider else []),
-        ROOT / "intel/preserve-signature.c", ROOT / "intel/startup-handoff.c",
-        *([provider] if provider else []), "-o", candidate)
+    def compile_backend(with_selector):
+        run("/usr/bin/clang", "-arch", "x86_64", "-dynamiclib", "-O2",
+            "-Wl,-headerpad_max_install_names", "-I", ROOT / "intel", "-I", STATE,
+            "-framework", "Security", "-framework", "CoreFoundation",
+            *(["-DNP_ENABLE_SELECTOR", ROOT / "intel/preserve-selector.c"] if with_selector else []),
+            ROOT / "intel/preserve-signature.c", ROOT / "intel/startup-handoff.c",
+            *([provider] if provider else []), "-o", candidate)
+    try:
+        compile_backend(selector_provider is not None)
+    except subprocess.CalledProcessError:
+        if selector_provider is None:
+            raise
+        selector_provider = None
+        print("INTEL_SELECTOR_BUILD_FAILED; compiling the working backend instead.", flush=True)
+        compile_backend(False)
     if provider:
         # The provider's install name may use @loader_path, which would otherwise
         # be relative to our own directory. Change only our new library's reference.
@@ -675,6 +684,7 @@ def main():
     env["STEAMPLAY_INTEL_ACTIVE_EXE"] = str(ACTIVE)
     env["STEAMPLAY_INTEL_SESSION_UI"] = "1"
     env["STEAMPLAY_INTEL_TRIAL_LOG"] = str(STATE / "trial.log")
+    env.pop("STEAMPLAY_INTEL_SELECTOR_PROVIDER", None)
     if selector_provider:
         env["STEAMPLAY_INTEL_SELECTOR_PROVIDER"] = str(selector_provider)
     env["STEAMPLAY_INTEL_PRESERVE_LIB"] = str(lib)
