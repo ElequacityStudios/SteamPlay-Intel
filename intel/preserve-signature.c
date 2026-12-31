@@ -90,10 +90,14 @@ static void on_image(const struct mach_header *header, intptr_t slide) {
     log_line("INTEL_PRESERVE_PROFILE_MATCHED");
 }
 
+static int mac_host(const char *s) {
+    return s && (!strcasecmp(s, "macos") || !strcasecmp(s, "osx") ||
+                 !strcasecmp(s, "darwin") || !strcasecmp(s, "macosx"));
+}
 static int host_linux_pair(const char *a, const char *b) {
     if (!a || !b) return 0;
-    return ((!strcasecmp(a, "macos") && !strcasecmp(b, "linux")) ||
-            (!strcasecmp(a, "linux") && !strcasecmp(b, "macos")));
+    return (mac_host(a) && !strcasecmp(b, "linux")) ||
+           (!strcasecmp(a, "linux") && mac_host(b));
 }
 
 static int adjust(int result, uintptr_t caller, const char *a, const char *b) {
@@ -138,6 +142,16 @@ __attribute__((noinline)) static int hooked_compare(const char *a, const char *b
     return n >= 5 ? adjust(result, caller,a,b) : result;
 }
 INTERPOSE(hooked_compare, strncasecmp);
+#elif NP_COMPARE_KIND == 5
+/* Valve's exported C comparison uses an int length, not size_t.
+ * Bind the original through its verified provider at link time. */
+extern int V_strnicmp(const char *, const char *, int);
+__attribute__((noinline)) static int hooked_compare(const char *a, const char *b, int n) {
+    uintptr_t caller = CALLER;
+    int result = V_strnicmp(a,b,n);
+    return n == INT_MAX ? adjust(result, caller,a,b) : result;
+}
+INTERPOSE(hooked_compare, V_strnicmp);
 #else
 #error Unverified comparison ABI
 #endif

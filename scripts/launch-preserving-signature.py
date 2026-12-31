@@ -25,7 +25,7 @@ STEAM = Path.home() / "Library/Application Support/Steam"
 ACTIVE = STEAM / "Steam.AppBundle/Steam/Contents/MacOS/steam_osx"
 OUTER = Path("/Applications/Steam.app")
 TOOL = STEAM / "compatibilitytools.d/steamplay-intel-proton"
-COMPARE = {"_strcmp": 1, "_strcasecmp": 2, "_strncmp": 3, "_strncasecmp": 4}
+COMPARE = {"_strcmp": 1, "_strcasecmp": 2, "_strncmp": 3, "_strncasecmp": 4, "_V_strnicmp": 5}
 
 
 def run(*args, **kwargs):
@@ -192,6 +192,8 @@ def self_test():
     assert instructions[1].operands[0].imm == 0x1100
     got, _ = compare_candidates(instructions, {0x1100: "_strcasecmp"}, {0x1107}, 0x1000)
     assert len(got) == 1
+    valve, _ = compare_candidates(instructions, {0x1100: "_V_strnicmp"}, {0x1107}, 0x1000)
+    assert len(valve) == 1 and valve[0][2] == "_V_strnicmp"
     assert not compare_candidates(instructions, {}, {0x1107}, 0x1000)[0]
     assert not compare_candidates(instructions, {0x1100: "_strcasecmp"}, set(), 0x1000)[0]
 
@@ -201,6 +203,17 @@ def discover(data):
     sig = load("intel_signatures", ROOT / "scripts/discover-intel-signatures.py")
     image = sig.MachO(data)
     imports = indirect_symbols(data)
+    # Cross-check the loader's imported symbols using Apple's own Mach-O tool.
+    # This also handles stub encodings not covered by our indirect-table parser.
+    listing = run("/usr/bin/otool", "-arch", "x86_64", "-Iv",
+                  ACTIVE.parent / "steamclient.dylib", capture_output=True, text=True).stdout
+    for line in listing.splitlines():
+        fields = line.split()
+        if len(fields) == 3 and fields[0].startswith("0x") and fields[2] in COMPARE:
+            address = int(fields[0], 16)
+            if address in imports and imports[address] != fields[2]:
+                raise RuntimeError("Imported symbol table disagreement")
+            imports[address] = fields[2]
     linux = set(image.strings("linux"))
     _, _, begin, off, length = image.text
     end = begin + length
@@ -254,7 +267,50 @@ def discover(data):
     ) % (COMPARE[symbol], hex(ret-image.text_base), hex(site-image.text_base),
          span, array(bytes.fromhex(image.uuid)), array(digest))
     print("INTEL_PRESERVE_COMPARE_VERIFIED", symbol, hex(call-image.text_base))
-    return header
+    return header, symbol
+
+
+def dependencies(path):
+    listing = run("/usr/bin/otool", "-arch", "x86_64", "-L", path,
+                  capture_output=True, text=True).stdout
+    return [line.strip().split(" (compatibility version", 1)[0]
+            for line in listing.splitlines() if " (compatibility version" in line]
+
+
+def comparison_provider(symbol):
+    """Link to the exact original Valve dependency exporting the comparison.
+    No unresolved dynamic lookup, no replacement of the original library.
+    """
+    client = ACTIVE.parent / "steamclient.dylib"
+    providers = []
+    for dep in dependencies(client):
+        if dep.startswith(("/usr/lib/", "/System/Library/")):
+            continue
+        choices = []
+        if dep.startswith(("@loader_path/", "@executable_path/", "@rpath/")):
+            relative = dep.split("/", 1)[1]
+            choices.append(ACTIVE.parent / relative)
+        elif dep.startswith("/"):
+            choices.append(Path(dep))
+        choices.append(ACTIVE.parent / Path(dep).name)
+        for file in dict.fromkeys(choices):
+            if not file.is_file():
+                continue
+            resolved = file.resolve()
+            if not resolved.is_relative_to(ACTIVE.parent.resolve()):
+                continue
+            nm = subprocess.run(["/usr/bin/nm", "-arch", "x86_64", "-gUj", str(resolved)],
+                                text=True, capture_output=True)
+            if nm.returncode == 0 and symbol in nm.stdout.splitlines():
+                if resolved not in providers:
+                    providers.append(resolved)
+                break
+    if len(providers) != 1:
+        raise RuntimeError("Expected one Valve comparison provider, found %d" % len(providers))
+    provider = providers[0]
+    run("/usr/bin/codesign", "--verify", "--strict", provider)
+    print("INTEL_PRESERVE_COMPARE_PROVIDER", provider.name, flush=True)
+    return provider
 
 
 def steam_stopped():
@@ -302,14 +358,25 @@ def main():
     if not (TOOL / "compatibilitytool.vdf").is_file():
         raise RuntimeError("Existing SteamPlay-Intel compatibility tool is missing.")
     from macho_intel import intel_slice
-    header = discover(intel_slice(ACTIVE.parent / "steamclient.dylib"))
+    header, symbol = discover(intel_slice(ACTIVE.parent / "steamclient.dylib"))
     (STATE / "preserve-profile.h").write_text(header)
     lib = STATE / "libsteamplay-intel-preserve.dylib"
     candidate = STATE / ".libsteamplay-intel-preserve.dylib"
+    provider = comparison_provider(symbol) if symbol == "_V_strnicmp" else None
     run("/usr/bin/clang", "-arch", "x86_64", "-dynamiclib", "-O2",
-        "-I", ROOT / "intel", "-I", STATE,
+        "-Wl,-headerpad_max_install_names", "-I", ROOT / "intel", "-I", STATE,
         "-framework", "Security", "-framework", "CoreFoundation",
-        ROOT / "intel/preserve-signature.c", "-o", candidate)
+        ROOT / "intel/preserve-signature.c",
+        *([provider] if provider else []), "-o", candidate)
+    if provider:
+        # The provider's install name may use @loader_path, which would otherwise
+        # be relative to our own directory. Change only our new library's reference.
+        linked = [dep for dep in dependencies(candidate)
+                  if Path(dep).name == provider.name]
+        if len(linked) != 1:
+            raise RuntimeError("Could not verify the linked Valve dependency")
+        if linked[0] != str(provider):
+            run("/usr/bin/install_name_tool", "-change", linked[0], provider, candidate)
     # Sign our own newly compiled library only; never sign a Valve file.
     run("/usr/bin/codesign", "-f", "-s", "-", candidate)
     run("/usr/bin/codesign", "--verify", "--strict", candidate)
@@ -327,8 +394,16 @@ def main():
         raise RuntimeError("An older signing trial must be restored first.")
     verify_valve(OUTER)
     verify_valve(ACTIVE)
-    ent = run("/usr/bin/codesign", "-d", "--entitlements", ":-", ACTIVE,
-              capture_output=True).stdout
+    result = run("/usr/bin/codesign", "-d", "--entitlements", ":-", ACTIVE,
+                 capture_output=True)
+    ent = result.stdout
+    if not ent:
+        # Some codesign versions emit the entitlement plist on stderr.
+        start = result.stderr.find(b"<?xml")
+        if start >= 0:
+            end = result.stderr.find(b"</plist>", start)
+            if end >= 0:
+                ent = result.stderr[start:end+len(b"</plist>")]
     import plistlib
     if plistlib.loads(ent).get("com.apple.developer.hid.virtual.device") is not True:
         raise RuntimeError("Original Steam lacks its expected virtual HID entitlement.")
