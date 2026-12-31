@@ -321,7 +321,23 @@ def steam_stopped():
 
 
 def verify_valve(path):
-    run("/usr/bin/codesign", "--verify", "--strict", path)
+    """Read-only signature verification; never sign a Valve executable."""
+    requirement = 'anchor apple generic and certificate leaf[subject.OU] = "MXGJJ98X76"'
+    command = ["/usr/bin/codesign", "--verify", "--strict", "-R", requirement]
+    result = subprocess.run([*command, str(path)], text=True, capture_output=True)
+    if result.returncode:
+        # Steam's downloaded inner executable is not a conventional .app.
+        # Its resource envelope may be unavailable to standalone codesign.
+        # Verify the executable signature and Valve certificate independently,
+        # only for this known resource-envelope error on the active executable.
+        if (path == ACTIVE and
+                "code has no resources but signature indicates they must be present"
+                in result.stderr):
+            run(*command, "--ignore-resources", path)
+            print("INTEL_PRESERVE_EXECUTABLE_SIGNATURE_VERIFIED (resource envelope not checked)",
+                  flush=True)
+        else:
+            raise RuntimeError("Valve signature verification failed: " + result.stderr.strip())
     result = subprocess.run(["/usr/bin/codesign", "-dv", "--verbose=4", str(path)],
                             check=True, text=True, capture_output=True)
     metadata = result.stdout + result.stderr
