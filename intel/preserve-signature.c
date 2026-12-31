@@ -23,6 +23,8 @@
 
 static _Atomic(uintptr_t) target_return;
 static atomic_int reported;
+static atomic_int ui_active;
+extern int np_session_ui_swap(int);
 extern int csops(pid_t, unsigned int, void *, size_t);
 
 static void log_line(const char *msg) {
@@ -102,10 +104,16 @@ static int host_linux_pair(const char *a, const char *b) {
 
 static int adjust(int result, uintptr_t caller, const char *a, const char *b) {
     uintptr_t expected = atomic_load(&target_return);
-    if (!expected || caller != expected || !result || !host_linux_pair(a, b))
+    if (!expected || caller != expected) return result;
+    if (!result || !host_linux_pair(a, b)) {
+        log_line("INTEL_PRESERVE_GATE_COMPARE_ARGUMENTS_NOT_MATCHED");
         return result;
-    if (!atomic_exchange(&reported, 1))
+    }
+    if (!atomic_exchange(&reported, 1)) {
         log_line("INTEL_PRESERVE_NATIVE_GATE_COMPARE_MATCHED");
+        if (np_session_ui_swap(1) >= 0)
+            atomic_store(&ui_active, 1);
+    }
     return 0;
 }
 
@@ -190,4 +198,9 @@ static void start(void) {
                    "INTEL_PRESERVE_HID_ENTITLEMENT_NOT_CONFIRMED");
     if (!hid) return;
     _dyld_register_func_for_add_image(on_image);
+}
+
+/* Restore only the UI asset we staged; never touch Valve's executable. */
+__attribute__((destructor)) static void finish(void) {
+    if (atomic_exchange(&ui_active, 0)) np_session_ui_swap(0);
 }

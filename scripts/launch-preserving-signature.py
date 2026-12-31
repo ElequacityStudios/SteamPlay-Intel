@@ -15,6 +15,7 @@ from pathlib import Path
 import platform
 import shutil
 import tempfile
+import time
 import struct
 import subprocess
 import sys
@@ -355,6 +356,77 @@ def verify_valve(path):
         raise RuntimeError("Refusing to launch a non-Valve-signed Steam: " + str(path))
 
 
+def prepare_session_ui(native):
+    # Recover only a previous patch with exactly recorded checksums. Never
+    # overwrite an asset Steam updated. No signed executable is changed.
+    original = STATE / "steamui.original"
+    patched = STATE / "steamui.patched"
+    record = STATE / "ui-session.txt"
+    asset = native.UI
+    if record.is_file():
+        before, after = record.read_text().splitlines()
+        current = native.sha(asset)
+        if current == after:
+            if native.sha(original) != before:
+                raise RuntimeError("UI backup checksum mismatch; not restoring.")
+            native.atomic_copy(original, asset)
+        elif current != before:
+            print("INTEL_PRESERVE_UI_UPDATED_EXTERNALLY")
+    raw = asset.read_bytes()
+    new = native.library_ui_bytes(native.compatibility_ui_bytes(raw))
+    for destination, contents in ((original, raw), (patched, new),
+                                   (record, (hashlib.sha256(raw).hexdigest()+"\n"+
+                                             hashlib.sha256(new).hexdigest()+"\n").encode())):
+        with tempfile.NamedTemporaryFile(dir=STATE, delete=False) as temp:
+            temp.write(contents)
+            temp.flush()
+            os.fsync(temp.fileno())
+        os.replace(temp.name, destination)
+    print("INTEL_PRESERVE_UI_STAGED (not applied until native gate activates)")
+
+
+def launch_and_report(env):
+    # Separate logs by launch, including dyld/Steam stderr. Do not equate
+    # starting a stock Steam process with a successful compatibility backend.
+    log = STATE / "trial.log"
+    log.write_text("")
+    console = STATE / "steam-console.log"
+    with console.open("wb") as stream:
+        process = subprocess.Popen([str(ACTIVE)], cwd=ACTIVE.parent, env=env,
+                                   stdout=stream, stderr=subprocess.STDOUT,
+                                   start_new_session=True)
+    print("Steam started; checking native backend activation...", flush=True)
+    seen = ""
+    for _ in range(120):
+        current = log.read_text(errors="replace")
+        if current != seen:
+            print(current[len(seen):], end="", flush=True)
+            seen = current
+        if ("INTEL_PRESERVE_NATIVE_GATE_COMPARE_MATCHED" in current and
+                ("INTEL_LIVE_SESSION_UI_APPLIED" in current or
+                 "INTEL_LIVE_SESSION_UI_FAILED" in current)):
+            print("Native gate activated. Test actual Windows game launch and Celeste input.",
+                  flush=True)
+            return
+        time.sleep(0.25)
+    print("INTEL_PRESERVE_BACKEND_NOT_CONFIRMED")
+    if not seen:
+        print("No injected-library marker: Steam may have ignored DYLD_INSERT_LIBRARIES.")
+    elif "INTEL_PRESERVE_HID_ENTITLEMENT_PRESENT" not in seen:
+        print("Original HID entitlement was not confirmed in the running process.")
+    elif "INTEL_PRESERVE_PROFILE_MATCHED" not in seen:
+        print("The loaded Steam client did not match the scanned image.")
+    else:
+        print("The native compatibility comparison was not intercepted.")
+    if process.poll() is not None:
+        print("Initial Steam process exit:", process.returncode)
+    if console.stat().st_size:
+        print(console.read_bytes()[-3000:].decode(errors="replace"))
+    print("Runtime log:", log)
+    print("Steam console:", console)
+    raise RuntimeError("Steam launch does not prove that the backend is active.")
+
+
 def merge_colon(existing, value):
     items = [item for item in existing.split(":") if item]
     if value not in items:
@@ -392,7 +464,7 @@ def main():
     run("/usr/bin/clang", "-arch", "x86_64", "-dynamiclib", "-O2",
         "-Wl,-headerpad_max_install_names", "-I", ROOT / "intel", "-I", STATE,
         "-framework", "Security", "-framework", "CoreFoundation",
-        ROOT / "intel/preserve-signature.c",
+        ROOT / "intel/preserve-signature.c", ROOT / "intel/startup-handoff.c",
         *([provider] if provider else []), "-o", candidate)
     if provider:
         # The provider's install name may use @loader_path, which would otherwise
@@ -435,6 +507,7 @@ def main():
             break
     if entitlements.get("com.apple.developer.hid.virtual.device") is not True:
         raise RuntimeError("Original Steam lacks its expected virtual HID entitlement.")
+    prepare_session_ui(native)
     env = dict(os.environ)
     env.pop("STEAMPLAY_INTEL_PROBE_ONLY", None)
     for key in ("STEAMPLAY_INTEL_STARTUP_HANDOFF", "STEAMPLAY_INTEL_LIVE_TRIAL",
@@ -449,13 +522,17 @@ def main():
     env["STEAM_EXTRA_COMPAT_TOOLS_PATHS"] = merge_colon(
         env.get("STEAM_EXTRA_COMPAT_TOOLS_PATHS", ""), str(TOOL.parent))
     env["DYLD_INSERT_LIBRARIES"] = merge_colon(env.get("DYLD_INSERT_LIBRARIES", ""), str(lib))
+    # Reuse the established checked UI swap, never the signing handoff.
+    env["STEAMPLAY_INTEL_STATE_DIR"] = str(STATE)
+    env["STEAMPLAY_INTEL_ACTIVE_EXE"] = str(ACTIVE)
+    env["STEAMPLAY_INTEL_SESSION_UI"] = "1"
+    env["STEAMPLAY_INTEL_TRIAL_LOG"] = str(STATE / "trial.log")
     env["STEAMPLAY_INTEL_PRESERVE_LIB"] = str(lib)
     env["STEAMPLAY_INTEL_PRESERVE_EXE"] = str(ACTIVE)
     env["STEAMPLAY_INTEL_PRESERVE_LOG"] = str(STATE / "trial.log")
     print("INTEL_PRESERVE_VALVE_SIGNATURE_VERIFIED")
     print("Launching Valve's original executable with mapping:", mapping, flush=True)
-    os.chdir(ACTIVE.parent)
-    os.execve(str(ACTIVE), [str(ACTIVE)], env)
+    launch_and_report(env)
 
 
 if __name__ == "__main__":
