@@ -397,7 +397,7 @@ def launch_and_report(env):
                                    start_new_session=True)
     print("Steam started; checking native backend activation...", flush=True)
     seen = ""
-    for _ in range(120):
+    for _ in range(160):
         current = log.read_text(errors="replace")
         if current != seen:
             print(current[len(seen):], end="", flush=True)
@@ -431,6 +431,14 @@ def launch_and_report(env):
         print("Native comparison intercepted, but the UI was not confirmed.")
     if process.poll() is not None:
         print("Initial Steam process exit:", process.returncode)
+    else:
+        print("Initial Steam process still alive:", process.pid)
+    # Distinguish relaunching into another PID from an image lookup failure.
+    ps = subprocess.run(["/bin/ps", "-axo", "pid,ppid,comm"],
+                        text=True, capture_output=True)
+    for line in ps.stdout.splitlines():
+        if line.strip().endswith("/steam_osx"):
+            print("INTEL_PRESERVE_PROCESS", line.strip())
     if console.stat().st_size:
         print(console.read_bytes()[-3000:].decode(errors="replace"))
     print("Runtime log:", log)

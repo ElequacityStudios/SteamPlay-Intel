@@ -13,6 +13,10 @@
 #include <limits.h>
 #include <stdatomic.h>
 #include <pthread.h>
+#include <spawn.h>
+#include <errno.h>
+#include <sys/stat.h>
+#include <crt_externs.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -29,16 +33,62 @@ static atomic_int compare_seen;
 static atomic_int image_seen;
 static atomic_int mismatch_reported;
 static atomic_int ui_active;
-extern int np_session_ui_swap(int);
+extern int np_intel_swap_checked(const char *, const char *, const char *, const char *);
+static int log_fd = -1;
+static char active_path[PATH_MAX], own_path[PATH_MAX], state_path[PATH_MAX];
+static char ui_target[PATH_MAX], ui_original[PATH_MAX], ui_patched[PATH_MAX];
+static char ui_before[65], ui_after[65];
+static int ui_ready;
+static pthread_mutex_t ui_lock = PTHREAD_MUTEX_INITIALIZER;
 extern int csops(pid_t, unsigned int, void *, size_t);
 
 static void log_line(const char *msg) {
-    const char *path = getenv("STEAMPLAY_INTEL_PRESERVE_LOG");
-    if (!path || path[0] != '/') return;
-    int fd = open(path, O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (log_fd >= 0) dprintf(log_fd, "%s pid=%d\n", msg, getpid());
+}
+
+static int capture_path(char *out, const char *key) {
+    const char *value = getenv(key);
+    if (!value || value[0] != '/' || strlen(value) >= PATH_MAX) return 0;
+    strcpy(out, value);
+    return 1;
+}
+static int join_path(char *out, const char *dir, const char *leaf) {
+    int n = snprintf(out, PATH_MAX, "%s/%s", dir, leaf);
+    return n > 0 && n < PATH_MAX;
+}
+static void capture_ui(void) {
+    char record[PATH_MAX], directory[PATH_MAX], data[131];
+    if (!capture_path(state_path, "STEAMPLAY_INTEL_STATE_DIR")) return;
+    struct stat st;
+    if (lstat(state_path, &st) || !S_ISDIR(st.st_mode) ||
+        st.st_uid != geteuid() || (st.st_mode & 077)) return;
+    strcpy(directory, active_path);
+    char *slash = strrchr(directory, '/');
+    if (!slash) return;
+    *slash = 0;
+    if (!join_path(ui_target, directory, "steamui/chunk~5ad53110ba.js") ||
+        !join_path(ui_original, state_path, "steamui.original") ||
+        !join_path(ui_patched, state_path, "steamui.patched") ||
+        !join_path(record, state_path, "ui-session.txt")) return;
+    int fd = open(record, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) return;
-    dprintf(fd, "%s pid=%d\n", msg, getpid());
+    ssize_t n = read(fd, data, sizeof(data));
     close(fd);
+    if (n != 130 || data[64] != '\n' || data[129] != '\n') return;
+    memcpy(ui_before, data, 64);
+    memcpy(ui_after, data+65, 64);
+    ui_ready = strspn(ui_before, "0123456789abcdef") == 64 &&
+               strspn(ui_after, "0123456789abcdef") == 64;
+}
+static int session_ui(int enable) {
+    pthread_mutex_lock(&ui_lock);
+    int rc = !ui_ready ? -1 : enable ?
+        np_intel_swap_checked(ui_target, ui_patched, ui_before, ui_after) :
+        np_intel_swap_checked(ui_target, ui_original, ui_after, ui_before);
+    if (enable) log_line(rc < 0 ? "INTEL_LIVE_SESSION_UI_FAILED" : "INTEL_LIVE_SESSION_UI_APPLIED");
+    else if (!rc) log_line("INTEL_LIVE_SESSION_UI_RESTORED");
+    pthread_mutex_unlock(&ui_lock);
+    return rc;
 }
 
 static int is_active_client(void) {
@@ -116,6 +166,7 @@ static void on_image(const struct mach_header *header, intptr_t slide) {
  * This is a read-only fallback for dyld versions with different callback timing. */
 static void *watch_images(void *unused) {
     (void)unused;
+    log_line("INTEL_PRESERVE_IMAGE_WATCHER_RUNNING");
     for (int i = 0; i < 300 && !atomic_load(&target_return); ++i) {
         uint32_t count = _dyld_image_count();
         for (uint32_t j = 0; j < count; ++j) {
@@ -160,7 +211,7 @@ static int adjust(int result, uintptr_t caller, const char *a, const char *b) {
     }
     if (!atomic_exchange(&reported, 1)) {
         log_line("INTEL_PRESERVE_NATIVE_GATE_COMPARE_MATCHED");
-        if (np_session_ui_swap(1) >= 0)
+        if (session_ui(1) >= 0)
             atomic_store(&ui_active, 1);
     }
     return 0;
@@ -206,6 +257,8 @@ extern int V_strnicmp(const char *, const char *, int);
 __attribute__((noinline)) static int hooked_compare(const char *a, const char *b, int n) {
     uintptr_t caller = CALLER;
     int result = V_strnicmp(a,b,n);
+    if (atomic_load(&hid_verified) && !atomic_exchange(&compare_seen, 1))
+        log_line("INTEL_PRESERVE_INTERPOSER_CALLED");
     return n == INT_MAX ? adjust(result, caller,a,b) : result;
 }
 INTERPOSE(hooked_compare, V_strnicmp);
@@ -213,22 +266,73 @@ INTERPOSE(hooked_compare, V_strnicmp);
 #error Unverified comparison ABI
 #endif
 
-/* dyld has already loaded our library. Stop it being inherited by games,
- * but keep every other existing insertion entry, including Valve's. */
-static void remove_own_insert(void) {
-    const char *own = getenv("STEAMPLAY_INTEL_PRESERVE_LIB");
-    char *filtered = NULL;
-    if (np_filter_insert(getenv("DYLD_INSERT_LIBRARIES"), own, &filtered) == 1) {
-        if (*filtered) setenv("DYLD_INSERT_LIBRARIES", filtered, 1);
-        else unsetenv("DYLD_INSERT_LIBRARIES");
-    }
-    free(filtered);
+/* Keep injection for a verified Steam self-relaunch; strip our exact library
+ * from all other explicit exec/spawn environments. Never remove Valve's dylibs. */
+static int is_steam_relaunch(const char *path) {
+    if (!path || !*active_path) return 0;
+    if (!strcmp(path, active_path)) return 1;
+    char actual[PATH_MAX], expected[PATH_MAX];
+    if (!realpath(path, actual) || !realpath(active_path, expected)) return 0;
+    return !strcmp(actual, expected);
 }
+static int child_env(const char *path, char *const envp[], char ***out) {
+    *out = NULL;
+    if (!*own_path || !envp) return 0;
+    if (is_steam_relaunch(path)) {
+        log_line("INTEL_PRESERVE_STEAM_RELAUNCH");
+        return 0;
+    }
+    return np_filter_child_env(envp, own_path, out);
+}
+static int preserve_execve(const char *path, char *const argv[], char *const envp[]) {
+    char **clean = NULL;
+    int rc = child_env(path, envp, &clean);
+    if (rc) { errno = rc; return -1; }
+    rc = execve(path, argv, clean ? clean : envp);
+    int saved = errno;
+    free(clean);
+    errno = saved;
+    return rc;
+}
+static int preserve_execv(const char *path, char *const argv[]) {
+    return preserve_execve(path, argv, *_NSGetEnviron());
+}
+static int preserve_spawn(pid_t *pid, const char *path,
+                          const posix_spawn_file_actions_t *fa,
+                          const posix_spawnattr_t *attr,
+                          char *const argv[], char *const envp[]) {
+    char **clean = NULL;
+    int rc = child_env(path, envp, &clean);
+    if (rc) return rc;
+    rc = posix_spawn(pid, path, fa, attr, argv, clean ? clean : envp);
+    free(clean);
+    return rc;
+}
+static int preserve_spawnp(pid_t *pid, const char *path,
+                           const posix_spawn_file_actions_t *fa,
+                           const posix_spawnattr_t *attr,
+                           char *const argv[], char *const envp[]) {
+    char **clean = NULL;
+    int rc = child_env(path, envp, &clean);
+    if (rc) return rc;
+    rc = posix_spawnp(pid, path, fa, attr, argv, clean ? clean : envp);
+    free(clean);
+    return rc;
+}
+INTERPOSE(preserve_execve, execve);
+INTERPOSE(preserve_execv, execv);
+INTERPOSE(preserve_spawn, posix_spawn);
+INTERPOSE(preserve_spawnp, posix_spawnp);
 
 __attribute__((constructor))
 static void start(void) {
-    remove_own_insert();
     if (!is_active_client()) return;
+    if (!capture_path(active_path, "STEAMPLAY_INTEL_PRESERVE_EXE") ||
+        !capture_path(own_path, "STEAMPLAY_INTEL_PRESERVE_LIB")) return;
+    char path[PATH_MAX];
+    if (capture_path(path, "STEAMPLAY_INTEL_PRESERVE_LOG"))
+        log_fd = open(path, O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+    capture_ui();
     log_line("INTEL_PRESERVE_LIBRARY_LOADED");
     uint32_t flags = 0;
     if (!csops(getpid(), 0, &flags, sizeof(flags))) {
@@ -247,14 +351,17 @@ static void start(void) {
                    "INTEL_PRESERVE_HID_ENTITLEMENT_NOT_CONFIRMED");
     if (!hid) return;
     atomic_store(&hid_verified, 1);
+    log_line("INTEL_PRESERVE_REGISTERING_IMAGE_CALLBACK");
     _dyld_register_func_for_add_image(on_image);
+    log_line("INTEL_PRESERVE_IMAGE_CALLBACK_REGISTERED");
     pthread_t watcher;
     if (pthread_create(&watcher, NULL, watch_images, NULL) == 0)
-        pthread_detach(watcher);
+        { pthread_detach(watcher); log_line("INTEL_PRESERVE_IMAGE_WATCHER_STARTED"); }
     else log_line("INTEL_PRESERVE_IMAGE_WATCHER_FAILED");
 }
 
 /* Restore only the UI asset we staged; never touch Valve's executable. */
 __attribute__((destructor)) static void finish(void) {
-    if (atomic_exchange(&ui_active, 0)) np_session_ui_swap(0);
+    if (atomic_exchange(&ui_active, 0)) session_ui(0);
+    log_line("INTEL_PRESERVE_PROCESS_EXIT");
 }
