@@ -403,21 +403,32 @@ def launch_and_report(env):
             print(current[len(seen):], end="", flush=True)
             seen = current
         if ("INTEL_PRESERVE_NATIVE_GATE_COMPARE_MATCHED" in current and
-                ("INTEL_LIVE_SESSION_UI_APPLIED" in current or
-                 "INTEL_LIVE_SESSION_UI_FAILED" in current)):
-            print("Native gate activated. Test actual Windows game launch and Celeste input.",
+                "INTEL_LIVE_SESSION_UI_APPLIED" in current):
+            print("Native gate activated and UI applied. Test Windows game launch and Celeste input.",
                   flush=True)
             return
+        if "INTEL_LIVE_SESSION_UI_FAILED" in current:
+            print("Native gate comparison intercepted, but UI swap failed.", flush=True)
+            break
         time.sleep(0.25)
     print("INTEL_PRESERVE_BACKEND_NOT_CONFIRMED")
     if not seen:
         print("No injected-library marker: Steam may have ignored DYLD_INSERT_LIBRARIES.")
     elif "INTEL_PRESERVE_HID_ENTITLEMENT_PRESENT" not in seen:
         print("Original HID entitlement was not confirmed in the running process.")
+    elif ("INTEL_PRESERVE_CLIENT_UUID_MISMATCH" in seen or
+          "INTEL_PRESERVE_PROFILE_REJECTED" in seen):
+        print("Loaded Steam client failed the audited UUID or instruction fingerprint.")
     elif "INTEL_PRESERVE_PROFILE_MATCHED" not in seen:
-        print("The loaded Steam client did not match the scanned image.")
+        print("The loaded client image was not resolved; no mismatch was established.")
+    elif "INTEL_PRESERVE_INTERPOSER_CALLED" not in seen:
+        print("Client located, but dyld did not call our comparison interposer.")
+    elif "INTEL_PRESERVE_GATE_COMPARE_ARGUMENTS_NOT_MATCHED" in seen:
+        print("Exact comparison call reached, but the expected linux operand was absent.")
+    elif "INTEL_PRESERVE_NATIVE_GATE_COMPARE_MATCHED" not in seen:
+        print("Interposer called, but not at the audited native compatibility comparison.")
     else:
-        print("The native compatibility comparison was not intercepted.")
+        print("Native comparison intercepted, but the UI was not confirmed.")
     if process.poll() is not None:
         print("Initial Steam process exit:", process.returncode)
     if console.stat().st_size:

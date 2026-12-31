@@ -12,6 +12,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <stdatomic.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -23,6 +24,10 @@
 
 static _Atomic(uintptr_t) target_return;
 static atomic_int reported;
+static atomic_int hid_verified;
+static atomic_int compare_seen;
+static atomic_int image_seen;
+static atomic_int mismatch_reported;
 static atomic_int ui_active;
 extern int np_session_ui_swap(int);
 extern int csops(pid_t, unsigned int, void *, size_t);
@@ -46,11 +51,11 @@ static int is_active_client(void) {
         !strcmp(actual, canonical);
 }
 
-static void on_image(const struct mach_header *header, intptr_t slide) {
-    Dl_info info;
-    if (!header || !dladdr(header, &info) || !info.dli_fname) return;
-    const char *base = strrchr(info.dli_fname, '/');
-    if (!base || strcmp(base + 1, "steamclient.dylib")) return;
+/* A dyld add-image callback can run before dladdr can resolve that image.
+ * Identify the client by the audited LC_UUID, not by a path lookup in the callback.
+ * For a file-backed Mach-O dylib the header is at the start of __TEXT. */
+static void validate_image(const struct mach_header *header, int named_client) {
+    if (!header || !atomic_load(&hid_verified) || atomic_load(&target_return)) return;
     const struct mach_header_64 *mh = (const void *)header;
     if (mh->magic != MH_MAGIC_64 || mh->cputype != CPU_TYPE_X86_64) return;
     const unsigned char *p = (const unsigned char *)(mh + 1);
@@ -75,37 +80,81 @@ static void on_image(const struct mach_header *header, intptr_t slide) {
         p += lc->cmdsize;
         left -= lc->cmdsize;
     }
-    if (!uuid || !text || memcmp(uuid->uuid, np_expected_uuid, 16) ||
-        NP_SITE_OFF > text->vmsize || NP_SITE_SIZE > text->vmsize - NP_SITE_OFF ||
-        NP_RETURN_OFF >= text->vmsize) {
-        log_line("INTEL_PRESERVE_PROFILE_REJECTED");
+    if (!uuid || memcmp(uuid->uuid, np_expected_uuid, 16)) {
+        if (named_client && !atomic_exchange(&mismatch_reported, 1))
+            log_line("INTEL_PRESERVE_CLIENT_UUID_MISMATCH");
         return;
     }
-    uintptr_t origin = (uintptr_t)text->vmaddr + (uintptr_t)slide;
+    if (!atomic_exchange(&image_seen, 1))
+        log_line("INTEL_PRESERVE_CLIENT_IMAGE_FOUND");
+    if (!text || text->fileoff != 0 ||
+        NP_SITE_OFF > text->filesize || NP_SITE_SIZE > text->filesize - NP_SITE_OFF ||
+        NP_RETURN_OFF >= text->filesize) {
+        if (!atomic_exchange(&mismatch_reported, 1))
+            log_line("INTEL_PRESERVE_PROFILE_REJECTED");
+        return;
+    }
+    uintptr_t origin = (uintptr_t)header;
     unsigned char digest[CC_SHA256_DIGEST_LENGTH];
     CC_SHA256((const void *)(origin + NP_SITE_OFF), NP_SITE_SIZE, digest);
     if (memcmp(digest, np_expected_digest, sizeof(digest))) {
-        log_line("INTEL_PRESERVE_PROFILE_REJECTED");
+        if (!atomic_exchange(&mismatch_reported, 1))
+            log_line("INTEL_PRESERVE_PROFILE_REJECTED");
         return;
     }
-    atomic_store(&target_return, origin + NP_RETURN_OFF);
-    log_line("INTEL_PRESERVE_PROFILE_MATCHED");
+    uintptr_t unset = 0;
+    if (atomic_compare_exchange_strong(&target_return, &unset, origin + NP_RETURN_OFF))
+        log_line("INTEL_PRESERVE_PROFILE_MATCHED");
 }
 
-static int mac_host(const char *s) {
-    return s && (!strcasecmp(s, "macos") || !strcasecmp(s, "osx") ||
-                 !strcasecmp(s, "darwin") || !strcasecmp(s, "macosx"));
+static void on_image(const struct mach_header *header, intptr_t slide) {
+    (void)slide;
+    validate_image(header, 0);
 }
-static int host_linux_pair(const char *a, const char *b) {
-    if (!a || !b) return 0;
-    return (mac_host(a) && !strcasecmp(b, "linux")) ||
-           (!strcasecmp(a, "linux") && mac_host(b));
+
+/* Also use the image enumeration API that succeeded in the old UI backend.
+ * This is a read-only fallback for dyld versions with different callback timing. */
+static void *watch_images(void *unused) {
+    (void)unused;
+    for (int i = 0; i < 300 && !atomic_load(&target_return); ++i) {
+        uint32_t count = _dyld_image_count();
+        for (uint32_t j = 0; j < count; ++j) {
+            const char *path = _dyld_get_image_name(j);
+            if (path && strstr(path, "steamclient.dylib"))
+                validate_image(_dyld_get_image_header(j), 1);
+            if (atomic_load(&target_return)) break;
+        }
+        usleep(100000);
+    }
+    if (!atomic_load(&target_return))
+        log_line("INTEL_PRESERVE_CLIENT_IMAGE_NOT_RESOLVED");
+    return NULL;
+}
+
+/* The comparison can execute before an asynchronous image watcher sees it.
+ * Resolve the caller synchronously, but only accept the audited return offset
+ * plus exact UUID and instruction hash. No memory writes to Valve's code. */
+static uintptr_t resolve_caller(uintptr_t caller) {
+    uintptr_t expected = atomic_load(&target_return);
+    if (expected || !atomic_load(&hid_verified)) return expected;
+    Dl_info info;
+    if (dladdr((const void *)caller, &info) && info.dli_fbase &&
+        caller >= (uintptr_t)info.dli_fbase &&
+        caller - (uintptr_t)info.dli_fbase == NP_RETURN_OFF)
+        validate_image((const struct mach_header *)info.dli_fbase, 1);
+    return atomic_load(&target_return);
 }
 
 static int adjust(int result, uintptr_t caller, const char *a, const char *b) {
-    uintptr_t expected = atomic_load(&target_return);
+    if (!atomic_load(&hid_verified)) return result;
+    if (!atomic_exchange(&compare_seen, 1))
+        log_line("INTEL_PRESERVE_INTERPOSER_CALLED");
+    uintptr_t expected = resolve_caller(caller);
     if (!expected || caller != expected) return result;
-    if (!result || !host_linux_pair(a, b)) {
+    /* The scanner proved a literal linux anchor and the exact field store.
+     * Do not assume a particular spelling of the host string. At this one
+     * verified return address, require the linux comparison operand. */
+    if (!a || !b || (strcasecmp(a, "linux") && strcasecmp(b, "linux"))) {
         log_line("INTEL_PRESERVE_GATE_COMPARE_ARGUMENTS_NOT_MATCHED");
         return result;
     }
@@ -197,7 +246,12 @@ static void start(void) {
     log_line(hid ? "INTEL_PRESERVE_HID_ENTITLEMENT_PRESENT" :
                    "INTEL_PRESERVE_HID_ENTITLEMENT_NOT_CONFIRMED");
     if (!hid) return;
+    atomic_store(&hid_verified, 1);
     _dyld_register_func_for_add_image(on_image);
+    pthread_t watcher;
+    if (pthread_create(&watcher, NULL, watch_images, NULL) == 0)
+        pthread_detach(watcher);
+    else log_line("INTEL_PRESERVE_IMAGE_WATCHER_FAILED");
 }
 
 /* Restore only the UI asset we staged; never touch Valve's executable. */
