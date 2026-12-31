@@ -340,7 +340,10 @@ INTERPOSE(selector_strlen,strlen);
 #endif
 #ifdef NP_SELECTOR_KIND_2
 __attribute__((noinline)) static int selector_strcmp(const char *a,const char *b) {
-    uintptr_t caller=CALLER; int result=strcmp(a,b); selector_dispatch(caller,2); return result;
+    uintptr_t caller=CALLER; int result=strcmp(a,b);
+    /* Only the equal branch reaches the registry lookup. */
+    if (!result) selector_dispatch(caller,2);
+    return result;
 }
 INTERPOSE(selector_strcmp,strcmp);
 #endif
@@ -361,6 +364,19 @@ __attribute__((noinline)) static int selector_memcmp(const void *a,const void *b
     uintptr_t caller=CALLER; int result=memcmp(a,b,n); selector_dispatch(caller,5); return result;
 }
 INTERPOSE(selector_memcmp,memcmp);
+#endif
+#ifdef NP_SELECTOR_KIND_9
+/* Mach-O's __Znwm is the Itanium ABI operator new(size_t). Call the original
+ * allocator first and retain its exact result/exception behavior. Only
+ * the verified dispatcher return address can invoke our registration. */
+extern void *_Znwm(size_t);
+__attribute__((noinline)) static void *selector_new(size_t size) {
+    uintptr_t caller=CALLER;
+    void *result=_Znwm(size);
+    if (result && size==0x60) selector_dispatch(caller,9);
+    return result;
+}
+INTERPOSE(selector_new,_Znwm);
 #endif
 #ifdef NP_SELECTOR_KIND_8
 __attribute__((noinline)) static int selector_strncasecmp(const char *a,const char *b,size_t n) {

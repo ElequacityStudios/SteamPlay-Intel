@@ -242,7 +242,7 @@ void np_selector_dispatch(uintptr_t image_base, uintptr_t caller) {
         p+=lc->cmdsize; left-=lc->cmdsize;
     }
     if(!found) return;
-    module=dlopen(provider,RTLD_NOW|RTLD_LOCAL);
+    if (!module) module=dlopen(provider,RTLD_NOW|RTLD_LOCAL);
     if(!module) { report("INTEL_SELECTOR_PROVIDER_FAILED %s",dlerror()); return; }
     int (*validate)(const struct mach_header_64 *,intptr_t,const struct np_intel_gate_profile *,void **)=dlsym(module,"np_intel_gate_validate");
     int (*prepare)(const struct mach_header_64 *,intptr_t)=dlsym(module,"np_intel_webui_prepare");
@@ -263,7 +263,9 @@ void np_selector_dispatch(uintptr_t image_base, uintptr_t caller) {
     if(validate(mh,slide,&np_selector_app_tool,&site)) goto rejected;
     find_app_tool=(mapping_get_fn)site;
     if(!named_tool(lookup_tool((void *)manager(),tool_name))) {
-        report("INTEL_SELECTOR_TOOL_NOT_REGISTERED"); return;
+        report("INTEL_SELECTOR_TOOL_NOT_REGISTERED; retry on later dispatch");
+        atomic_store(&registration_attempted,0);
+        return;
     }
     uintptr_t code=0; size_t length=0;
     if(find_section(mh,slide,"__TEXT","__text",&code,&length)) goto rejected;

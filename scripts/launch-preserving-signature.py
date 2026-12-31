@@ -314,173 +314,42 @@ def prepare_native_selector(data, symbol):
         raise RuntimeError("Unexpected dispatcher size.")
     instructions = list(decoder.disasm(raw_at(0x93694, size), dispatch))
     imports = indirect_symbols(data)
-    kinds = {"_strlen":1, "_strcmp":2, "_strcasecmp":3, "_strncmp":4,
-             "_memcmp":5, "_V_strnicmp":6, "_V_stricmp":7, "_strncasecmp":8}
+    # The supplied Intel dispatch audit contains an ordinary C++ allocation
+    # before the registry lookup (0x936f6 -> 0x936fb). A second direct
+    # strcmp call precedes lookup on the conditional route-name path.
+    # Require the exact locally decoded instructions and imported symbols,
+    # instead of another speculative search of the call graph.
     listing = run("/usr/bin/otool", "-arch", "x86_64", "-Iv",
                   ACTIVE.parent / "steamclient.dylib", capture_output=True, text=True).stdout
     for line in listing.splitlines():
         fields=line.split()
-        if len(fields)==3 and fields[0].startswith("0x") and fields[2] in kinds:
+        if len(fields)==3 and fields[0].startswith("0x") and fields[2] in ("__Znwm", "_strcmp"):
             addr=int(fields[0],16)
             if addr in imports and imports[addr]!=fields[2]:
                 raise RuntimeError("Selector imported symbol table disagreement")
             imports[addr]=fields[2]
-    # Search the actual native call graph, not just imports directly in
-    # DispatchJob. Keep the chain of exact return addresses for runtime
-    # verification. Registration must occur before the registry lookup.
-    kinds.pop("_V_stricmp", None)  # avoid another unverified provider dependency
-    starts = sorted(a for a in image.starts if begin <= a < begin+length)
-    boundaries = set(starts)
-    cache = {dispatch: instructions}
-    def function_rows(address):
-        if address not in boundaries:
-            return []
-        if address not in cache:
-            i = bisect.bisect_left(starts, address)
-            stop = starts[i+1] if i+1 < len(starts) else begin+length
-            size = stop-address
-            cache[address] = list(decoder.disasm(raw_at(address-base,size),address)) if 0<size<=8192 else []
-        return cache[address]
-    def target(ins):
-        if ins.mnemonic!="call" or len(ins.operands)!=1:
-            return None
-        op=ins.operands[0]
-        if op.type==X86_OP_IMM:
-            return op.imm
-        if op.type==X86_OP_MEM and op.mem.base==X86_REG_RIP:
-            return ins.address+ins.size+op.mem.disp
-        return None
-    lookup=[ins.address for ins in instructions if target(ins)==base+0x94208]
-    if len(lookup)!=1:
-        raise RuntimeError("Dispatcher registry lookup no longer unique.")
-    candidates=set()
-    def descend(rows, stop, chain, visited, depth):
-        for ins in rows:
-            if ins.address>=stop:
-                break
-            address=target(ins)
-            if address is None:
-                continue
-            ret=ins.address+ins.size
-            symbol=imports.get(address)
-            if symbol in kinds:
-                candidates.add((kinds[symbol], tuple(x-base for x in (ret,*chain))))
-            elif depth and address in boundaries and address not in visited:
-                # Never descend into the registry lookup or dispatcher.
-                if address not in (base+0x94208,dispatch):
-                    descend(function_rows(address), 2**64, (ret,*chain), visited|{address}, depth-1)
-            if len(candidates)>=192:
-                return
-    descend(instructions,lookup[0],(),{dispatch},2)
-    direct_or_helper=len(candidates)
-    # The dispatcher may do nothing but call its registry accessor before
-    # lookup. Also inspect its direct callers for a straight-line call on
-    # the same thread immediately before DispatchJob. Validate each E8
-    # candidate by decoding the containing function, not raw byte matches.
-    if len(candidates)<192:
-        text=data[off:off+length]
-        pos=0
-        caller_functions=set()
-        while True:
-            pos=text.find(b"\xe8",pos)
-            if pos<0 or pos+5>len(text):
-                break
-            pc=begin+pos
-            if pc+5+int.from_bytes(text[pos+1:pos+5],"little",signed=True)==dispatch:
-                i=bisect.bisect_right(starts,pc)-1
-                if i>=0:
-                    caller_functions.add(starts[i])
-            pos+=1
-        for fn in sorted(caller_functions):
-            rows=function_rows(fn)
-            for i,ins in enumerate(rows):
-                if target(ins)!=dispatch:
-                    continue
-                # Do not use calls separated by a branch, return or trap:
-                # they may be in an unrelated branch of the caller.
-                j=i-1
-                while j>=0 and i-j<=40:
-                    op=rows[j].mnemonic
-                    if op.startswith(("j","ret","loop")) or op in ("ud2","int3"):
-                        break
-                    j-=1
-                segment=rows[j+1:i]
-                descend(segment,ins.address,(),{fn,dispatch},1)
-                if len(candidates)>=192:
-                    break
-            if len(candidates)>=192:
-                break
-    # A missing route is also a usable dispatch-thread rendezvous, provided
-    # the lookup has already returned -1 and no live route entry is held.
-    # Prove the two branches from the lookup-result comparison, then accept
-    # only calls exclusive to the miss branch. Do not register while inside
-    # the lookup itself or while an existing entry may be in use.
-    miss_paths=0
-    if not candidates:
-        index=next(i for i,row in enumerate(instructions) if row.address==lookup[0])
-        by_address={row.address:i for i,row in enumerate(instructions)}
-        def reachable(entry):
-            seen=set()
-            todo=[entry]
-            while todo:
-                pc=todo.pop()
-                if pc in seen or pc not in by_address:
-                    continue
-                seen.add(pc)
-                row=instructions[by_address[pc]]
-                op=row.mnemonic
-                if op.startswith("ret") or op in ("ud2","int3"):
-                    continue
-                next_pc=row.address+row.size
-                if op.startswith("j"):
-                    if len(row.operands)==1 and row.operands[0].type==X86_OP_IMM:
-                        todo.append(row.operands[0].imm)
-                    if op!="jmp":
-                        todo.append(next_pc)
-                else:
-                    todo.append(next_pc)
-            return seen
-        for i in range(index+1,min(index+5,len(instructions)-1)):
-            check,branch=instructions[i:i+2]
-            # Require EAX to still be the lookup result. Only harmless
-            # register copies and NOPs may precede the comparison.
-            prefix=instructions[index+1:i]
-            if any(row.mnemonic!="nop" for row in prefix):
-                continue
-            if (check.mnemonic!="cmp" or len(check.operands)!=2 or
-                check.op_str not in ("eax, -1","eax, 0xffffffff") or
-                branch.mnemonic not in ("je","jz","jne","jnz") or
-                len(branch.operands)!=1 or branch.operands[0].type!=X86_OP_IMM):
-                continue
-            taken,fallthrough=branch.operands[0].imm,branch.address+branch.size
-            miss,hit=(taken,fallthrough) if branch.mnemonic in ("je","jz") else (fallthrough,taken)
-            exclusive=reachable(miss)-reachable(hit)
-            # If the miss path loops into the registry lookup again, refuse.
-            if lookup[0] in reachable(miss):
-                continue
-            for row in instructions:
-                if row.address not in exclusive or row.address<=lookup[0]:
-                    continue
-                imported=imports.get(target(row))
-                if imported in kinds:
-                    candidates.add((kinds[imported],(row.address+row.size-base,)))
-            miss_paths=len(candidates)
-            if candidates:
-                print("INTEL_SELECTOR_MISSING_ROUTE_PATH",hex(miss-base),
-                      "direct_imports",miss_paths,flush=True)
-                break
-    if not candidates:
-        print("INTEL_SELECTOR_DISPATCH_AUDIT_BEGIN",flush=True)
-        for row in instructions:
-            address=target(row)
-            name=imports.get(address,"") if address is not None else ""
-            print(hex(row.address-base),row.mnemonic,row.op_str,name,flush=True)
-        print("INTEL_SELECTOR_DISPATCH_AUDIT_END",flush=True)
-        raise RuntimeError("No supported pre-lookup or exclusive missing-route import; selector not installed.")
-    candidates=sorted(candidates,key=lambda x:(len(x[1]),x[0],x[1]))
-    print("INTEL_SELECTOR_TRIGGER_CANDIDATES",len(candidates),
-          "dispatch_paths",direct_or_helper,"caller_paths",len(candidates)-direct_or_helper-miss_paths,
-          "missing_route_paths",miss_paths,flush=True)
+    rows={ins.address-base:ins for ins in instructions}
+    def exact(relative, mnemonic, operands):
+        row=rows.get(relative)
+        if not row or row.mnemonic!=mnemonic or row.op_str!=operands:
+            raise RuntimeError("Selector dispatcher evidence changed at "+hex(relative))
+        return row
+    exact(0x936e7,"cmp","qword ptr [rax + 0x100], -1")
+    exact(0x936ef,"je",hex(base+0x93721))
+    exact(0x936f1,"mov","edi, 0x60")
+    exact(0x936f6,"call",hex(base+0x15d8d36))
+    exact(0x936fb,"mov","r15, rax")
+    exact(0x937a0,"call",hex(base+0x94208))
+    exact(0x937a5,"cmp","eax, -1")
+    exact(0x937a8,"je",hex(base+0x938dc))
+    exact(0x938bd,"call",hex(base+0x15d946e))
+    exact(0x938c2,"test","eax, eax")
+    exact(0x938c4,"je",hex(base+0x93995))
+    exact(0x939a0,"jmp",hex(base+0x93763))
+    if imports.get(base+0x15d8d36)!="__Znwm" or imports.get(base+0x15d946e)!="_strcmp":
+        raise RuntimeError("Audited selector imports changed.")
+    candidates=[(9,(0x936fb,)),(2,(0x938c2,))]
+    print("INTEL_SELECTOR_TRIGGER_CANDIDATES 2: operator new before lookup, strcmp on alternate route path",flush=True)
     # Reuse the original audit's exact SHA-256 fingerprints, not guesses.
     profiles = {
         "mapping_get":(0x681d78,"36aaef8b61fad6ae60690a11e2674f8dfe1344452b15a4b4931fad5b8f87fccf"),
@@ -753,15 +622,15 @@ def main():
             "-framework", "Security", "-framework", "CoreFoundation",
             *(["-DNP_ENABLE_SELECTOR", ROOT / "intel/preserve-selector.c"] if with_selector else []),
             ROOT / "intel/preserve-signature.c", ROOT / "intel/startup-handoff.c",
-            *([provider] if provider else []), "-o", candidate)
+            *([provider] if provider else []),
+            *(["-lc++", "-fexceptions"] if with_selector else []), "-o", candidate)
     try:
         compile_backend(selector_provider is not None)
     except subprocess.CalledProcessError:
         if selector_provider is None:
             raise
-        selector_provider = None
-        print("INTEL_SELECTOR_BUILD_FAILED; compiling the working backend instead.", flush=True)
-        compile_backend(False)
+        raise RuntimeError("Selector compilation failed before launching Steam; "
+                           "the working backend is unchanged.")
     if provider:
         # The provider's install name may use @loader_path, which would otherwise
         # be relative to our own directory. Change only our new library's reference.
