@@ -27,6 +27,7 @@
 #include "insert-filter.h"
 #ifdef NP_ENABLE_SELECTOR
 #include "selector-profile.h"
+#include <execinfo.h>
 void np_selector_configure(const char *);
 void np_selector_manager(uintptr_t);
 void np_selector_dispatch(uintptr_t,uintptr_t);
@@ -99,10 +100,35 @@ static int session_ui(int enable) {
 
 #ifdef NP_ENABLE_SELECTOR
 void np_preserve_selector_log(const char *msg) { log_line(msg); }
-static void selector_dispatch(uintptr_t caller) {
+static _Thread_local int selector_busy;
+static void selector_dispatch(uintptr_t caller, unsigned kind) {
     uintptr_t expected=atomic_load(&target_return);
-    if(expected && caller==expected-NP_RETURN_OFF+NP_SELECTOR_RETURN_OFF)
-        np_selector_dispatch(expected-NP_RETURN_OFF,caller);
+    if(!expected || selector_busy) return;
+    uintptr_t base=expected-NP_RETURN_OFF;
+    if(caller<base) return;
+    uintptr_t relative=caller-base;
+    for(size_t i=0;i<sizeof(np_selector_triggers)/sizeof(np_selector_triggers[0]);++i) {
+        const struct np_selector_trigger *t=&np_selector_triggers[i];
+        if(t->kind!=kind || t->returns[0]!=relative) continue;
+        selector_busy=1;
+        int verified=t->depth==1;
+        if(!verified) {
+            void *frames[32];
+            int count=backtrace(frames,32);
+            for(int j=0;j+(int)t->depth<=count;++j) {
+                unsigned k=0;
+                for(;k<t->depth;++k)
+                    if((uintptr_t)frames[j+k]!=base+t->returns[k]) break;
+                if(k==t->depth) {verified=1;break;}
+            }
+        }
+        if(verified) {
+            np_selector_dispatch(base,caller);
+            selector_busy=0;
+            return;
+        }
+        selector_busy=0;
+    }
 }
 #endif
 
@@ -283,7 +309,7 @@ __attribute__((used,noinline)) int np_selector_compare_body(const char *a,const 
             np_selector_manager(self);
         result=adjusted;
     }
-    selector_dispatch(caller);
+    selector_dispatch(caller,6);
     return result;
 }
 __attribute__((naked,noinline)) static int hooked_compare(const char *a,const char *b,int n) {
@@ -304,48 +330,43 @@ INTERPOSE(hooked_compare, V_strnicmp);
 #endif
 
 #ifdef NP_ENABLE_SELECTOR
-/* One imported call in the audited native dispatch function. The original
- * function always executes. Register routes only at the exact return address. */
-#if NP_SELECTOR_TRIGGER_KIND == 1
+/* Preserve every imported function's semantics. Only the exact call chain
+ * validated by the scanner can trigger registration. */
+#ifdef NP_SELECTOR_KIND_1
 __attribute__((noinline)) static size_t selector_strlen(const char *s) {
-    uintptr_t caller=CALLER; size_t result=strlen(s); selector_dispatch(caller); return result;
+    uintptr_t caller=CALLER; size_t result=strlen(s); selector_dispatch(caller,1); return result;
 }
 INTERPOSE(selector_strlen,strlen);
-#elif NP_SELECTOR_TRIGGER_KIND == 2
+#endif
+#ifdef NP_SELECTOR_KIND_2
 __attribute__((noinline)) static int selector_strcmp(const char *a,const char *b) {
-    uintptr_t caller=CALLER; int result=strcmp(a,b); selector_dispatch(caller); return result;
+    uintptr_t caller=CALLER; int result=strcmp(a,b); selector_dispatch(caller,2); return result;
 }
 INTERPOSE(selector_strcmp,strcmp);
-#elif NP_SELECTOR_TRIGGER_KIND == 3
+#endif
+#ifdef NP_SELECTOR_KIND_3
 __attribute__((noinline)) static int selector_strcasecmp(const char *a,const char *b) {
-    uintptr_t caller=CALLER; int result=strcasecmp(a,b); selector_dispatch(caller); return result;
+    uintptr_t caller=CALLER; int result=strcasecmp(a,b); selector_dispatch(caller,3); return result;
 }
 INTERPOSE(selector_strcasecmp,strcasecmp);
-#elif NP_SELECTOR_TRIGGER_KIND == 4
+#endif
+#ifdef NP_SELECTOR_KIND_4
 __attribute__((noinline)) static int selector_strncmp(const char *a,const char *b,size_t n) {
-    uintptr_t caller=CALLER; int result=strncmp(a,b,n); selector_dispatch(caller); return result;
+    uintptr_t caller=CALLER; int result=strncmp(a,b,n); selector_dispatch(caller,4); return result;
 }
 INTERPOSE(selector_strncmp,strncmp);
-#elif NP_SELECTOR_TRIGGER_KIND == 5
+#endif
+#ifdef NP_SELECTOR_KIND_5
 __attribute__((noinline)) static int selector_memcmp(const void *a,const void *b,size_t n) {
-    uintptr_t caller=CALLER; int result=memcmp(a,b,n); selector_dispatch(caller); return result;
+    uintptr_t caller=CALLER; int result=memcmp(a,b,n); selector_dispatch(caller,5); return result;
 }
 INTERPOSE(selector_memcmp,memcmp);
-#elif NP_SELECTOR_TRIGGER_KIND == 6
-/* V_strnicmp shares the verified gate interposer above. */
-#elif NP_SELECTOR_TRIGGER_KIND == 7
-extern int V_stricmp(const char *,const char *);
-__attribute__((noinline)) static int selector_v_stricmp(const char *a,const char *b) {
-    uintptr_t caller=CALLER; int result=V_stricmp(a,b); selector_dispatch(caller); return result;
-}
-INTERPOSE(selector_v_stricmp,V_stricmp);
-#elif NP_SELECTOR_TRIGGER_KIND == 8
+#endif
+#ifdef NP_SELECTOR_KIND_8
 __attribute__((noinline)) static int selector_strncasecmp(const char *a,const char *b,size_t n) {
-    uintptr_t caller=CALLER; int result=strncasecmp(a,b,n); selector_dispatch(caller); return result;
+    uintptr_t caller=CALLER; int result=strncasecmp(a,b,n); selector_dispatch(caller,8); return result;
 }
 INTERPOSE(selector_strncasecmp,strncasecmp);
-#else
-#error No audited selector trigger
 #endif
 #endif
 

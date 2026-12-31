@@ -220,8 +220,9 @@ static uintptr_t manager(void) {
 }
 
 void np_selector_dispatch(uintptr_t image_base, uintptr_t caller) {
-    if (!image_base || caller!=image_base+NP_SELECTOR_RETURN_OFF ||
-        !*provider || !manager() || atomic_exchange(&registration_attempted,1)) return;
+    (void)caller; /* Exact call chain validated by the interposer. */
+    if (!image_base || !*provider || !manager() ||
+        atomic_exchange(&registration_attempted,1)) return;
     report("INTEL_SELECTOR_DISPATCH_REACHED");
     const struct mach_header_64 *mh=(const void *)image_base;
     const unsigned char *p=(const unsigned char *)(mh+1);

@@ -325,29 +325,96 @@ def prepare_native_selector(data, symbol):
             if addr in imports and imports[addr]!=fields[2]:
                 raise RuntimeError("Selector imported symbol table disagreement")
             imports[addr]=fields[2]
-    choices=[]
-    lookup=[]
-    for ins in instructions:
+    # Search the actual native call graph, not just imports directly in
+    # DispatchJob. Keep the chain of exact return addresses for runtime
+    # verification. Registration must occur before the registry lookup.
+    kinds.pop("_V_stricmp", None)  # avoid another unverified provider dependency
+    starts = sorted(a for a in image.starts if begin <= a < begin+length)
+    boundaries = set(starts)
+    cache = {dispatch: instructions}
+    def function_rows(address):
+        if address not in boundaries:
+            return []
+        if address not in cache:
+            i = bisect.bisect_left(starts, address)
+            stop = starts[i+1] if i+1 < len(starts) else begin+length
+            size = stop-address
+            cache[address] = list(decoder.disasm(raw_at(address-base,size),address)) if 0<size<=8192 else []
+        return cache[address]
+    def target(ins):
         if ins.mnemonic!="call" or len(ins.operands)!=1:
-            continue
+            return None
         op=ins.operands[0]
         if op.type==X86_OP_IMM:
-            addr=op.imm
-        elif op.type==X86_OP_MEM and op.mem.base==X86_REG_RIP:
-            addr=ins.address+ins.size+op.mem.disp
-        else:
-            continue
-        if addr==base+0x94208:
-            lookup.append(ins.address)
-        if imports.get(addr) in kinds:
-            choices.append((ins.address, ins.address+ins.size, imports[addr]))
-    if len(lookup)!=1 or not choices:
-        raise RuntimeError("No audited imported call in WebUI dispatch; no selector trial installed.")
-    # Prefer a call before the native registry lookup, not within the lookup.
-    before=[x for x in choices if x[0]<lookup[0]]
-    if not before:
-        raise RuntimeError("No supported import before the native registry lookup; no selector trial installed.")
-    _, ret, trigger=before[-1]
+            return op.imm
+        if op.type==X86_OP_MEM and op.mem.base==X86_REG_RIP:
+            return ins.address+ins.size+op.mem.disp
+        return None
+    lookup=[ins.address for ins in instructions if target(ins)==base+0x94208]
+    if len(lookup)!=1:
+        raise RuntimeError("Dispatcher registry lookup no longer unique.")
+    candidates=set()
+    def descend(rows, stop, chain, visited, depth):
+        for ins in rows:
+            if ins.address>=stop:
+                break
+            address=target(ins)
+            if address is None:
+                continue
+            ret=ins.address+ins.size
+            symbol=imports.get(address)
+            if symbol in kinds:
+                candidates.add((kinds[symbol], tuple(x-base for x in (ret,*chain))))
+            elif depth and address in boundaries and address not in visited:
+                # Never descend into the registry lookup or dispatcher.
+                if address not in (base+0x94208,dispatch):
+                    descend(function_rows(address), 2**64, (ret,*chain), visited|{address}, depth-1)
+            if len(candidates)>=192:
+                return
+    descend(instructions,lookup[0],(),{dispatch},2)
+    direct_or_helper=len(candidates)
+    # The dispatcher may do nothing but call its registry accessor before
+    # lookup. Also inspect its direct callers for a straight-line call on
+    # the same thread immediately before DispatchJob. Validate each E8
+    # candidate by decoding the containing function, not raw byte matches.
+    if len(candidates)<192:
+        text=data[off:off+length]
+        pos=0
+        caller_functions=set()
+        while True:
+            pos=text.find(b"\xe8",pos)
+            if pos<0 or pos+5>len(text):
+                break
+            pc=begin+pos
+            if pc+5+int.from_bytes(text[pos+1:pos+5],"little",signed=True)==dispatch:
+                i=bisect.bisect_right(starts,pc)-1
+                if i>=0:
+                    caller_functions.add(starts[i])
+            pos+=1
+        for fn in sorted(caller_functions):
+            rows=function_rows(fn)
+            for i,ins in enumerate(rows):
+                if target(ins)!=dispatch:
+                    continue
+                # Do not use calls separated by a branch, return or trap:
+                # they may be in an unrelated branch of the caller.
+                j=i-1
+                while j>=0 and i-j<=40:
+                    op=rows[j].mnemonic
+                    if op.startswith(("j","ret","loop")) or op in ("ud2","int3"):
+                        break
+                    j-=1
+                segment=rows[j+1:i]
+                descend(segment,ins.address,(),{fn,dispatch},1)
+                if len(candidates)>=192:
+                    break
+            if len(candidates)>=192:
+                break
+    if not candidates:
+        raise RuntimeError("No supported pre-dispatch import in audited call graph; no selector trial installed.")
+    candidates=sorted(candidates,key=lambda x:(len(x[1]),x[0],x[1]))
+    print("INTEL_SELECTOR_TRIGGER_CANDIDATES",len(candidates),
+          "dispatch_paths",direct_or_helper,"caller_paths",len(candidates)-direct_or_helper,flush=True)
     # Reuse the original audit's exact SHA-256 fingerprints, not guesses.
     profiles = {
         "mapping_get":(0x681d78,"36aaef8b61fad6ae60690a11e2674f8dfe1344452b15a4b4931fad5b8f87fccf"),
@@ -364,8 +431,13 @@ def prepare_native_selector(data, symbol):
     def array(b):
         return "{"+",".join(hex(x) for x in b)+"}"
     header=["#pragma once",'#include "gate.h"',
-            "#define NP_SELECTOR_RETURN_OFF "+hex(ret-base),
-            "#define NP_SELECTOR_TRIGGER_KIND "+str(kinds[trigger])]
+            "struct np_selector_trigger { unsigned kind, depth; uintptr_t returns[3]; };",
+            "static const struct np_selector_trigger np_selector_triggers[] = {"]
+    for kind,chain in candidates:
+        header.append("  {"+str(kind)+","+str(len(chain))+",{"+",".join(hex(x) for x in chain)+"}},")
+    header.append("};")
+    for kind in sorted({kind for kind,_ in candidates}):
+        header.append("#define NP_SELECTOR_KIND_"+str(kind)+" 1")
     for name,(offset,expected) in profiles.items():
         digest=hashlib.sha256(raw_at(offset,64)).hexdigest()
         if expected and digest!=expected:
@@ -384,7 +456,7 @@ def prepare_native_selector(data, symbol):
     if not needed<=exports:
         raise RuntimeError("Packaged WebUI provider is missing required exports.")
     (STATE/"selector-profile.h").write_text("\n".join(header)+"\n")
-    print("INTEL_SELECTOR_PREFLIGHT_OK",trigger,hex(ret-base),flush=True)
+    print("INTEL_SELECTOR_PREFLIGHT_OK",len(candidates),"verified call paths",flush=True)
     return provider
 
 
