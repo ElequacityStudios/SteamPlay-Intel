@@ -25,6 +25,12 @@
 #include <unistd.h>
 #include "preserve-profile.h"
 #include "insert-filter.h"
+#ifdef NP_ENABLE_SELECTOR
+#include "selector-profile.h"
+void np_selector_configure(const char *);
+void np_selector_manager(uintptr_t);
+void np_selector_dispatch(uintptr_t,uintptr_t);
+#endif
 
 static _Atomic(uintptr_t) target_return;
 static atomic_int reported;
@@ -90,6 +96,15 @@ static int session_ui(int enable) {
     pthread_mutex_unlock(&ui_lock);
     return rc;
 }
+
+#ifdef NP_ENABLE_SELECTOR
+void np_preserve_selector_log(const char *msg) { log_line(msg); }
+static void selector_dispatch(uintptr_t caller) {
+    uintptr_t expected=atomic_load(&target_return);
+    if(expected && caller==expected-NP_RETURN_OFF+NP_SELECTOR_RETURN_OFF)
+        np_selector_dispatch(expected-NP_RETURN_OFF,caller);
+}
+#endif
 
 static int is_active_client(void) {
     const char *expected = getenv("STEAMPLAY_INTEL_PRESERVE_EXE");
@@ -254,6 +269,27 @@ INTERPOSE(hooked_compare, strncasecmp);
 /* Valve's exported C comparison uses an int length, not size_t.
  * Bind the original through its verified provider at link time. */
 extern int V_strnicmp(const char *, const char *, int);
+#ifdef NP_ENABLE_SELECTOR
+/* At the audited constructor call the manager is in callee-saved RBX.
+ * Capture it before any compiler prologue, preserving the original ABI. */
+__attribute__((used,noinline)) int np_selector_compare_body(const char *a,const char *b,int n,uintptr_t caller,uintptr_t self) {
+    int result=V_strnicmp(a,b,n);
+    if(atomic_load(&hid_verified) && !atomic_exchange(&compare_seen,1))
+        log_line("INTEL_PRESERVE_INTERPOSER_CALLED");
+    if(n==INT_MAX) {
+        int adjusted=adjust(result,caller,a,b);
+        if(caller==atomic_load(&target_return) && adjusted==0 &&
+           a && b && (!strcasecmp(a,"linux")||!strcasecmp(b,"linux")))
+            np_selector_manager(self);
+        result=adjusted;
+    }
+    selector_dispatch(caller);
+    return result;
+}
+__attribute__((naked,noinline)) static int hooked_compare(const char *a,const char *b,int n) {
+    __asm__ volatile("movq (%rsp), %rcx\n\tmovq %rbx, %r8\n\tjmp _np_selector_compare_body");
+}
+#else
 __attribute__((noinline)) static int hooked_compare(const char *a, const char *b, int n) {
     uintptr_t caller = CALLER;
     int result = V_strnicmp(a,b,n);
@@ -261,9 +297,56 @@ __attribute__((noinline)) static int hooked_compare(const char *a, const char *b
         log_line("INTEL_PRESERVE_INTERPOSER_CALLED");
     return n == INT_MAX ? adjust(result, caller,a,b) : result;
 }
+#endif
 INTERPOSE(hooked_compare, V_strnicmp);
 #else
 #error Unverified comparison ABI
+#endif
+
+#ifdef NP_ENABLE_SELECTOR
+/* One imported call in the audited native dispatch function. The original
+ * function always executes. Register routes only at the exact return address. */
+#if NP_SELECTOR_TRIGGER_KIND == 1
+__attribute__((noinline)) static size_t selector_strlen(const char *s) {
+    uintptr_t caller=CALLER; size_t result=strlen(s); selector_dispatch(caller); return result;
+}
+INTERPOSE(selector_strlen,strlen);
+#elif NP_SELECTOR_TRIGGER_KIND == 2
+__attribute__((noinline)) static int selector_strcmp(const char *a,const char *b) {
+    uintptr_t caller=CALLER; int result=strcmp(a,b); selector_dispatch(caller); return result;
+}
+INTERPOSE(selector_strcmp,strcmp);
+#elif NP_SELECTOR_TRIGGER_KIND == 3
+__attribute__((noinline)) static int selector_strcasecmp(const char *a,const char *b) {
+    uintptr_t caller=CALLER; int result=strcasecmp(a,b); selector_dispatch(caller); return result;
+}
+INTERPOSE(selector_strcasecmp,strcasecmp);
+#elif NP_SELECTOR_TRIGGER_KIND == 4
+__attribute__((noinline)) static int selector_strncmp(const char *a,const char *b,size_t n) {
+    uintptr_t caller=CALLER; int result=strncmp(a,b,n); selector_dispatch(caller); return result;
+}
+INTERPOSE(selector_strncmp,strncmp);
+#elif NP_SELECTOR_TRIGGER_KIND == 5
+__attribute__((noinline)) static int selector_memcmp(const void *a,const void *b,size_t n) {
+    uintptr_t caller=CALLER; int result=memcmp(a,b,n); selector_dispatch(caller); return result;
+}
+INTERPOSE(selector_memcmp,memcmp);
+#elif NP_SELECTOR_TRIGGER_KIND == 6
+/* V_strnicmp shares the verified gate interposer above. */
+#elif NP_SELECTOR_TRIGGER_KIND == 7
+extern int V_stricmp(const char *,const char *);
+__attribute__((noinline)) static int selector_v_stricmp(const char *a,const char *b) {
+    uintptr_t caller=CALLER; int result=V_stricmp(a,b); selector_dispatch(caller); return result;
+}
+INTERPOSE(selector_v_stricmp,V_stricmp);
+#elif NP_SELECTOR_TRIGGER_KIND == 8
+__attribute__((noinline)) static int selector_strncasecmp(const char *a,const char *b,size_t n) {
+    uintptr_t caller=CALLER; int result=strncasecmp(a,b,n); selector_dispatch(caller); return result;
+}
+INTERPOSE(selector_strncasecmp,strncasecmp);
+#else
+#error No audited selector trigger
+#endif
 #endif
 
 /* Keep injection for a verified Steam self-relaunch; strip our exact library
@@ -333,6 +416,9 @@ static void start(void) {
     if (capture_path(path, "STEAMPLAY_INTEL_PRESERVE_LOG"))
         log_fd = open(path, O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
     capture_ui();
+#ifdef NP_ENABLE_SELECTOR
+    np_selector_configure(getenv("STEAMPLAY_INTEL_SELECTOR_PROVIDER"));
+#endif
     log_line("INTEL_PRESERVE_LIBRARY_LOADED");
     uint32_t flags = 0;
     if (!csops(getpid(), 0, &flags, sizeof(flags))) {

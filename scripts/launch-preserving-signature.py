@@ -280,6 +280,114 @@ def discover(data):
     return header, symbol
 
 
+def prepare_native_selector(data, symbol):
+    """Use only the already audited Intel dispatch and manager constructor.
+    Refuse to build a selector if no supported import is available on the
+    dispatch thread. The successful compatibility backend remains unchanged."""
+    import json
+    from capstone import Cs, CS_ARCH_X86, CS_MODE_64
+    from capstone.x86_const import X86_OP_IMM, X86_OP_MEM, X86_REG_RIP
+    if symbol != "_V_strnicmp":
+        raise RuntimeError("Selector manager capture requires the audited Valve comparison.")
+    sig = load("selector_signatures", ROOT / "scripts/discover-intel-signatures.py")
+    image = sig.MachO(data)
+    _, _, begin, off, length = image.text
+    base = image.text_base
+    decoder = Cs(CS_ARCH_X86, CS_MODE_64)
+    decoder.detail = True
+    def raw_at(relative, n):
+        at = off + base + relative - begin
+        if at < off or at + n > off + length:
+            raise RuntimeError("Selector offset outside audited code")
+        return data[at:at+n]
+    # The precise gate call shown by the user's binary: test eax,eax;
+    # sete byte ptr [rbx+0x810]. RBX is captured before the callee prologue.
+    gate = list(decoder.disasm(raw_at(0x67e0dd, 9), base + 0x67e0dd))
+    if len(gate) != 2 or gate[0].mnemonic != "test" or gate[0].op_str != "eax, eax" or gate[1].mnemonic != "sete" or gate[1].op_str != "byte ptr [rbx + 0x810]":
+        raise RuntimeError("Selector manager register evidence changed.")
+    dispatch = base + 0x93694
+    index = bisect.bisect_left(image.starts, dispatch)
+    if index+1 >= len(image.starts) or image.starts[index] != dispatch:
+        raise RuntimeError("Dispatch function boundary changed.")
+    size = image.starts[index+1] - dispatch
+    if not 0 < size < 4096:
+        raise RuntimeError("Unexpected dispatcher size.")
+    instructions = list(decoder.disasm(raw_at(0x93694, size), dispatch))
+    imports = indirect_symbols(data)
+    kinds = {"_strlen":1, "_strcmp":2, "_strcasecmp":3, "_strncmp":4,
+             "_memcmp":5, "_V_strnicmp":6, "_V_stricmp":7, "_strncasecmp":8}
+    listing = run("/usr/bin/otool", "-arch", "x86_64", "-Iv",
+                  ACTIVE.parent / "steamclient.dylib", capture_output=True, text=True).stdout
+    for line in listing.splitlines():
+        fields=line.split()
+        if len(fields)==3 and fields[0].startswith("0x") and fields[2] in kinds:
+            addr=int(fields[0],16)
+            if addr in imports and imports[addr]!=fields[2]:
+                raise RuntimeError("Selector imported symbol table disagreement")
+            imports[addr]=fields[2]
+    choices=[]
+    lookup=[]
+    for ins in instructions:
+        if ins.mnemonic!="call" or len(ins.operands)!=1:
+            continue
+        op=ins.operands[0]
+        if op.type==X86_OP_IMM:
+            addr=op.imm
+        elif op.type==X86_OP_MEM and op.mem.base==X86_REG_RIP:
+            addr=ins.address+ins.size+op.mem.disp
+        else:
+            continue
+        if addr==base+0x94208:
+            lookup.append(ins.address)
+        if imports.get(addr) in kinds:
+            choices.append((ins.address, ins.address+ins.size, imports[addr]))
+    if len(lookup)!=1 or not choices:
+        raise RuntimeError("No audited imported call in WebUI dispatch; no selector trial installed.")
+    # Prefer a call before the native registry lookup, not within the lookup.
+    before=[x for x in choices if x[0]<lookup[0]]
+    if not before:
+        raise RuntimeError("No supported import before the native registry lookup; no selector trial installed.")
+    _, ret, trigger=before[-1]
+    # Reuse the original audit's exact SHA-256 fingerprints, not guesses.
+    profiles = {
+        "mapping_get":(0x681d78,"36aaef8b61fad6ae60690a11e2674f8dfe1344452b15a4b4931fad5b8f87fccf"),
+        "mapping_set":(0x680a90,"82d8d91b6f168956b10ed5109dff7dcdd7d219b7a5e64b7e864870900c9a9ed7"),
+        "app_tool":(0x681bb0,"7101e71752c57e7e4941a816d4d257270ff78c3b995f54623f2e6e3093acf81f"),
+        "tool_lookup":(0x680692,None),
+    }
+    # Name lookup has no fixed hash in the old source; corroborate the two
+    # audited native calls and bind the local 64 bytes to the verified UUID.
+    for at in (0x681cde,0x6822a5):
+        row=list(decoder.disasm(raw_at(at,5),base+at))
+        if len(row)!=1 or row[0].mnemonic!="call" or row[0].operands[0].type!=X86_OP_IMM or row[0].operands[0].imm!=base+0x680692:
+            raise RuntimeError("Native tool lookup evidence changed.")
+    def array(b):
+        return "{"+",".join(hex(x) for x in b)+"}"
+    header=["#pragma once",'#include "gate.h"',
+            "#define NP_SELECTOR_RETURN_OFF "+hex(ret-base),
+            "#define NP_SELECTOR_TRIGGER_KIND "+str(kinds[trigger])]
+    for name,(offset,expected) in profiles.items():
+        digest=hashlib.sha256(raw_at(offset,64)).hexdigest()
+        if expected and digest!=expected:
+            raise RuntimeError("Selector native profile changed: "+name)
+        header.append("static const struct np_intel_gate_profile np_selector_"+name+" = {"+
+                      ".uuid="+array(bytes.fromhex(image.uuid))+",.entry_offset="+hex(offset)+
+                      ",.enabled_offset=0x810,.prefix_sha256="+array(bytes.fromhex(digest))+"};")
+    resources=Path.home()/"Applications/SteamPlay-Intel.app/Contents/Resources"
+    provider=resources/"libsteamplay-intel-live.dylib"
+    info=json.loads((resources/"build-info.json").read_text())
+    if not provider.is_file() or hashlib.sha256(provider.read_bytes()).hexdigest()!=info.get("sha256"):
+        raise RuntimeError("Existing packaged WebUI provider checksum mismatch.")
+    exports=set(run("/usr/bin/nm","-arch","x86_64","-gUj",provider,capture_output=True,text=True).stdout.splitlines())
+    needed={"_np_intel_gate_validate","_np_intel_webui_prepare","_np_find_section",
+            "_np_rtti_vptr","_np_webui_register_route","_np_webui_parse_into"}
+    if not needed<=exports:
+        raise RuntimeError("Packaged WebUI provider is missing required exports.")
+    (STATE/"selector-profile.h").write_text("\n".join(header)+"\n")
+    print("INTEL_SELECTOR_PREFLIGHT_OK",trigger,hex(ret-base),flush=True)
+    return provider
+
+
 def dependencies(path):
     listing = run("/usr/bin/otool", "-arch", "x86_64", "-L", path,
                   capture_output=True, text=True).stdout
@@ -404,13 +512,23 @@ def launch_and_report(env):
             seen = current
         if ("INTEL_PRESERVE_NATIVE_GATE_COMPARE_MATCHED" in current and
                 "INTEL_LIVE_SESSION_UI_APPLIED" in current):
-            print("Native gate activated and UI applied. Test Windows game launch and Celeste input.",
-                  flush=True)
-            return
+            if "STEAMPLAY_INTEL_SELECTOR_PROVIDER" not in env:
+                print("Native gate activated and UI applied. Test Windows game launch and Celeste input.",
+                      flush=True)
+                return
+            if "INTEL_SELECTOR_ROUTES_READY" in current:
+                print("Native gate, UI and selector routes ready. Open a game's Compatibility tab.",
+                      flush=True)
+                return
         if "INTEL_LIVE_SESSION_UI_FAILED" in current:
             print("Native gate comparison intercepted, but UI swap failed.", flush=True)
             break
         time.sleep(0.25)
+    if ("INTEL_PRESERVE_NATIVE_GATE_COMPARE_MATCHED" in seen and
+            "INTEL_LIVE_SESSION_UI_APPLIED" in seen):
+        print("INTEL_PRESERVE_CORE_ACTIVE_SELECTOR_NOT_CONFIRMED")
+        print("Compatibility backend remains active. Selector registration did not confirm both native routes.")
+        return
     print("INTEL_PRESERVE_BACKEND_NOT_CONFIRMED")
     if not seen:
         print("No injected-library marker: Steam may have ignored DYLD_INSERT_LIBRARIES.")
@@ -458,6 +576,8 @@ def main():
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--appid", type=int, help="Known Windows-only app to test")
     group.add_argument("--all-windows", action="store_true", help="Native wildcard mapping")
+    parser.add_argument("--native-selector", action="store_true",
+                        help="Opt-in experimental native WebUI selector")
     parser.add_argument("--check-only", action="store_true",
                         help="Scan and build, without restoring or launching Steam")
     args = parser.parse_args()
@@ -475,7 +595,15 @@ def main():
     if not (TOOL / "compatibilitytool.vdf").is_file():
         raise RuntimeError("Existing SteamPlay-Intel compatibility tool is missing.")
     from macho_intel import intel_slice
-    header, symbol = discover(intel_slice(ACTIVE.parent / "steamclient.dylib"))
+    data = intel_slice(ACTIVE.parent / "steamclient.dylib")
+    header, symbol = discover(data)
+    selector_provider = None
+    if args.native_selector:
+        try:
+            selector_provider = prepare_native_selector(data, symbol)
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+            print("INTEL_SELECTOR_PREFLIGHT_UNAVAILABLE:", error, flush=True)
+            print("Continuing with the working compatibility backend; selector unchanged.", flush=True)
     (STATE / "preserve-profile.h").write_text(header)
     lib = STATE / "libsteamplay-intel-preserve.dylib"
     candidate = STATE / ".libsteamplay-intel-preserve.dylib"
@@ -483,6 +611,7 @@ def main():
     run("/usr/bin/clang", "-arch", "x86_64", "-dynamiclib", "-O2",
         "-Wl,-headerpad_max_install_names", "-I", ROOT / "intel", "-I", STATE,
         "-framework", "Security", "-framework", "CoreFoundation",
+        *(["-DNP_ENABLE_SELECTOR", ROOT / "intel/preserve-selector.c"] if selector_provider else []),
         ROOT / "intel/preserve-signature.c", ROOT / "intel/startup-handoff.c",
         *([provider] if provider else []), "-o", candidate)
     if provider:
@@ -546,6 +675,8 @@ def main():
     env["STEAMPLAY_INTEL_ACTIVE_EXE"] = str(ACTIVE)
     env["STEAMPLAY_INTEL_SESSION_UI"] = "1"
     env["STEAMPLAY_INTEL_TRIAL_LOG"] = str(STATE / "trial.log")
+    if selector_provider:
+        env["STEAMPLAY_INTEL_SELECTOR_PROVIDER"] = str(selector_provider)
     env["STEAMPLAY_INTEL_PRESERVE_LIB"] = str(lib)
     env["STEAMPLAY_INTEL_PRESERVE_EXE"] = str(ACTIVE)
     env["STEAMPLAY_INTEL_PRESERVE_LOG"] = str(STATE / "trial.log")
