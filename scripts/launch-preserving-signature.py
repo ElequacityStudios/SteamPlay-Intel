@@ -1,0 +1,363 @@
+#!/usr/bin/env python3
+"""Experimental, signature-preserving SteamPlay-Intel launcher.
+
+No executable or dylib belonging to Valve is signed, edited, or patched.
+Find exactly one imported comparison that initializes the audited 0x810
+compatibility flag; otherwise stop before touching the existing installation.
+The injected library changes the return value only at that exact callsite.
+"""
+import argparse
+import bisect
+import hashlib
+import importlib.util
+import os
+from pathlib import Path
+import platform
+import struct
+import subprocess
+import sys
+import venv
+
+ROOT = Path(__file__).resolve().parent.parent
+SUP = Path.home() / "Library/Application Support/SteamPlay-Intel"
+STATE = SUP / "signature-preserving"
+STEAM = Path.home() / "Library/Application Support/Steam"
+ACTIVE = STEAM / "Steam.AppBundle/Steam/Contents/MacOS/steam_osx"
+OUTER = Path("/Applications/Steam.app")
+TOOL = STEAM / "compatibilitytools.d/steamplay-intel-proton"
+COMPARE = {"_strcmp": 1, "_strcasecmp": 2, "_strncmp": 3, "_strncasecmp": 4}
+
+
+def run(*args, **kwargs):
+    return subprocess.run([str(x) for x in args], check=True, **kwargs)
+
+
+def load(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def ensure_capstone():
+    try:
+        import capstone
+        if capstone.__version__ == "5.0.6":
+            return
+    except ImportError:
+        pass
+    target = STATE / "venv"
+    venv.EnvBuilder(with_pip=True).create(target)
+    python = target / "bin/python"
+    run(python, "-m", "pip", "install", "--disable-pip-version-check",
+        "--only-binary=:all:", "capstone==5.0.6")
+    os.execv(str(python), [str(python), *sys.argv])
+
+
+def indirect_symbols(data):
+    """Read the exact imported symbol attached to a Mach-O stub or GOT slot."""
+    _, _, _, _, ncmds, sizeofcmds, _, _ = struct.unpack_from("<8I", data)
+    pos = 32
+    symtab = dysymtab = None
+    sections = []
+    for _ in range(ncmds):
+        cmd, size = struct.unpack_from("<II", data, pos)
+        if size < 8 or pos + size > 32 + sizeofcmds:
+            raise ValueError("Invalid Mach-O load command")
+        if cmd == 2:
+            symtab = struct.unpack_from("<6I", data, pos)[2:]
+        elif cmd == 0xb:
+            dysymtab = struct.unpack_from("<20I", data, pos)[14:16]
+        elif cmd == 0x19:
+            count = struct.unpack_from("<I", data, pos + 64)[0]
+            if 72 + count * 80 > size:
+                raise ValueError("Invalid section table")
+            for i in range(count):
+                s = struct.unpack_from("<16s16sQQIIIIIIII", data, pos + 72 + 80*i)
+                section_type = s[8] & 255
+                if section_type in (6, 7, 8, 0x10):
+                    stride = s[10] if section_type == 8 else 8
+                    if stride:
+                        sections.append((s[2], s[3], s[9], stride))
+        pos += size
+    if not symtab or not dysymtab:
+        raise ValueError("No indirect symbol metadata")
+    symoff, nsyms, stroff, strsize = symtab
+    indoff, nind = dysymtab
+    if symoff + nsyms*16 > len(data) or stroff + strsize > len(data) or indoff + nind*4 > len(data):
+        raise ValueError("Invalid symbol table")
+    result = {}
+    for address, length, first, stride in sections:
+        if length % stride or first + length//stride > nind:
+            continue
+        for i in range(length//stride):
+            index = struct.unpack_from("<I", data, indoff + 4*(first+i))[0]
+            if index >= nsyms:
+                continue
+            string_index = struct.unpack_from("<I", data, symoff+index*16)[0]
+            if string_index >= strsize:
+                continue
+            end = data.find(b"\0", stroff+string_index, stroff+strsize)
+            if end < 0:
+                continue
+            symbol = data[stroff+string_index:end].decode("ascii", "replace")
+            result[address+i*stride] = symbol
+    return result
+
+
+def compare_candidates(instructions, imports, linux, text_base):
+    """Conservative x86_64 data-flow pattern: comparison, zero-test, SETE,
+    byte store to the exact compatibility-manager field. No guessed callsites.
+    """
+    from capstone.x86_const import X86_OP_IMM, X86_OP_MEM, X86_OP_REG, X86_REG_RIP
+    candidates, observations = [], []
+
+    def store(ins):
+        ops = ins.operands
+        return bool(ops and ops[0].type == X86_OP_MEM and ops[0].size == 1
+                    and ops[0].mem.disp == 0x810 and ops[0].mem.base
+                    and ops[0].mem.base != X86_REG_RIP and not ops[0].mem.index)
+
+    def call_symbol(ins):
+        if ins.mnemonic != "call" or len(ins.operands) != 1:
+            return ""
+        op = ins.operands[0]
+        if op.type == X86_OP_IMM:
+            return imports.get(op.imm, "")
+        if op.type == X86_OP_MEM and op.mem.base == X86_REG_RIP:
+            return imports.get(ins.address+ins.size+op.mem.disp, "")
+        return ""
+
+    def zero_test(ins):
+        ops = ins.operands
+        if len(ops) != 2 or ops[0].type != X86_OP_REG:
+            return False
+        if ins.reg_name(ops[0].reg) != "eax":
+            return False
+        return (ins.mnemonic == "test" and ops[1].type == X86_OP_REG
+                and ops[1].reg == ops[0].reg) or (
+                ins.mnemonic == "cmp" and ops[1].type == X86_OP_IMM
+                and ops[1].imm == 0)
+
+    def linux_ref(ins):
+        return any(op.type == X86_OP_MEM and op.mem.base == X86_REG_RIP
+                   and ins.address + ins.size + op.mem.disp in linux
+                   for op in ins.operands)
+
+    for i, write in enumerate(instructions):
+        if not store(write):
+            continue
+        if write.mnemonic not in ("sete", "setz", "mov"):
+            continue
+        if write.mnemonic == "mov" and (len(write.operands) != 2 or
+                                        write.operands[1].type != X86_OP_REG):
+            continue
+        observations.append((write.address-text_base, [
+            (hex(j.address-text_base), j.mnemonic, j.op_str)
+            for j in instructions[max(0,i-12):i+1]]))
+        k = i
+        if write.mnemonic == "mov":
+            if i == 0:
+                continue
+            setcc = instructions[i-1]
+            if (setcc.mnemonic not in ("sete", "setz") or len(setcc.operands) != 1
+                    or setcc.operands[0].type != X86_OP_REG
+                    or setcc.operands[0].reg != write.operands[1].reg):
+                continue
+            k -= 1
+        if k < 2 or not zero_test(instructions[k-1]):
+            continue
+        call = instructions[k-2]
+        symbol = call_symbol(call)
+        if symbol not in COMPARE:
+            continue
+        window = instructions[max(0,k-14):k-2]
+        anchors = [n for n, ins in enumerate(window) if linux_ref(ins)]
+        if not anchors or any(j.mnemonic.startswith("j") or j.mnemonic == "call"
+                              for j in window[anchors[-1]+1:]):
+            continue
+        candidates.append((call.address, call.address+call.size, symbol,
+                           window[anchors[-1]].address, write.address+write.size))
+    return candidates, observations
+
+
+def self_test():
+    from capstone import Cs, CS_ARCH_X86, CS_MODE_64
+    decoder = Cs(CS_ARCH_X86, CS_MODE_64)
+    decoder.detail = True
+    # lea rsi,[rip+0x100]; call 0x1100; test eax,eax;
+    # sete al; mov byte ptr [rbx+0x810],al
+    code = bytes.fromhex("488d3500010000e8f400000085c00f94c0888310080000")
+    instructions = list(decoder.disasm(code, 0x1000))
+    assert instructions[1].operands[0].imm == 0x1100
+    got, _ = compare_candidates(instructions, {0x1100: "_strcasecmp"}, {0x1107}, 0x1000)
+    assert len(got) == 1
+    assert not compare_candidates(instructions, {}, {0x1107}, 0x1000)[0]
+    assert not compare_candidates(instructions, {0x1100: "_strcasecmp"}, set(), 0x1000)[0]
+
+
+def discover(data):
+    from capstone import Cs, CS_ARCH_X86, CS_MODE_64
+    sig = load("intel_signatures", ROOT / "scripts/discover-intel-signatures.py")
+    image = sig.MachO(data)
+    imports = indirect_symbols(data)
+    linux = set(image.strings("linux"))
+    _, _, begin, off, length = image.text
+    end = begin + length
+    starts = [a for a in image.starts if begin <= a < end]
+    decoder = Cs(CS_ARCH_X86, CS_MODE_64)
+    decoder.detail = True
+    decoder.skipdata = True
+    indices = set()
+    offset = off
+    while True:
+        offset = data.find(b"\x10\x08\x00\x00", offset, off+length)
+        if offset < 0:
+            break
+        idx = bisect.bisect_right(starts, begin+offset-off)-1
+        if idx >= 0:
+            indices.add(idx)
+        offset += 4
+    candidates, observations = [], []
+    for idx in sorted(indices):
+        start = starts[idx]
+        stop = starts[idx+1] if idx+1 < len(starts) else end
+        if stop-start > 1024*1024:
+            continue
+        ins = [i for i in decoder.disasm(data[off+start-begin:off+stop-begin], start)
+               if i.id]
+        found, seen = compare_candidates(ins, imports, linux, image.text_base)
+        candidates.extend(found)
+        observations.extend(seen)
+    if len(candidates) != 1:
+        print("INTEL_PRESERVE_COMPARE_CANDIDATES", len(candidates))
+        for at, rows in observations[:20]:
+            print("INTEL_PRESERVE_GATE_STORE", hex(at), rows)
+        raise RuntimeError("No unique imported constructor comparison. "
+                           "No Steam files have been modified.")
+    call, ret, symbol, first, last = candidates[0]
+    site = first
+    span = last-first
+    if not 0 < span <= 256:
+        raise RuntimeError("Invalid comparison window")
+    digest = hashlib.sha256(data[off+site-begin:off+last-begin]).digest()
+    def array(raw):
+        return "{" + ",".join(hex(x) for x in raw) + "}"
+    header = (
+        "#pragma once\n"
+        "#define NP_COMPARE_KIND %d\n"
+        "#define NP_RETURN_OFF %s\n"
+        "#define NP_SITE_OFF %s\n"
+        "#define NP_SITE_SIZE %d\n"
+        "static const unsigned char np_expected_uuid[16] = %s;\n"
+        "static const unsigned char np_expected_digest[32] = %s;\n"
+    ) % (COMPARE[symbol], hex(ret-image.text_base), hex(site-image.text_base),
+         span, array(bytes.fromhex(image.uuid)), array(digest))
+    print("INTEL_PRESERVE_COMPARE_VERIFIED", symbol, hex(call-image.text_base))
+    return header
+
+
+def steam_stopped():
+    for name in ("steam_osx", "steam"):
+        if subprocess.run(["/usr/bin/pgrep", "-x", name],
+                          stdout=subprocess.DEVNULL).returncode == 0:
+            raise RuntimeError("Quit Steam completely first.")
+
+
+def verify_valve(path):
+    run("/usr/bin/codesign", "--verify", "--strict", path)
+    result = subprocess.run(["/usr/bin/codesign", "-dv", "--verbose=4", str(path)],
+                            check=True, text=True, capture_output=True)
+    metadata = result.stdout + result.stderr
+    if "TeamIdentifier=MXGJJ98X76" not in metadata or "Signature=adhoc" in metadata:
+        raise RuntimeError("Refusing to launch a non-Valve-signed Steam: " + str(path))
+
+
+def merge_colon(existing, value):
+    items = [item for item in existing.split(":") if item]
+    if value not in items:
+        items.insert(0,value)
+    return ":".join(items)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--appid", type=int, help="Known Windows-only app to test")
+    group.add_argument("--all-windows", action="store_true", help="Native wildcard mapping")
+    parser.add_argument("--check-only", action="store_true",
+                        help="Scan and build, without restoring or launching Steam")
+    args = parser.parse_args()
+    if not args.check_only and not args.all_windows and not (args.appid and 0 < args.appid < 2**32):
+        parser.error("Choose --appid for a known Windows-only game, or --all-windows")
+    if platform.system() != "Darwin" or platform.machine() != "x86_64":
+        raise RuntimeError("Intel macOS required.")
+    steam_stopped()
+    os.umask(0o077)
+    STATE.mkdir(parents=True, exist_ok=True)
+    ensure_capstone()
+    self_test()
+    native = load("native_installer", ROOT / "scripts/install-intel-native.py")
+    native.verify_current_profile()
+    if not (TOOL / "compatibilitytool.vdf").is_file():
+        raise RuntimeError("Existing SteamPlay-Intel compatibility tool is missing.")
+    from macho_intel import intel_slice
+    header = discover(intel_slice(ACTIVE.parent / "steamclient.dylib"))
+    (STATE / "preserve-profile.h").write_text(header)
+    lib = STATE / "libsteamplay-intel-preserve.dylib"
+    candidate = STATE / ".libsteamplay-intel-preserve.dylib"
+    run("/usr/bin/clang", "-arch", "x86_64", "-dynamiclib", "-O2",
+        "-I", ROOT / "intel", "-I", STATE,
+        "-framework", "Security", "-framework", "CoreFoundation",
+        ROOT / "intel/preserve-signature.c", "-o", candidate)
+    # Sign our own newly compiled library only; never sign a Valve file.
+    run("/usr/bin/codesign", "-f", "-s", "-", candidate)
+    run("/usr/bin/codesign", "--verify", "--strict", candidate)
+    os.replace(candidate, lib)
+    print("INTEL_PRESERVE_LIBRARY_BUILT")
+    if args.check_only:
+        return
+    steam_stopped()
+    # Existing installer uses checked backups and restores only its own changes.
+    if native.MANIFEST.is_file():
+        native.restore()
+    elif native.STATE.exists():
+        raise RuntimeError("Incomplete legacy installation; backups preserved.")
+    if (SUP / "live-trial/canonical-signing-backup").exists():
+        raise RuntimeError("An older signing trial must be restored first.")
+    verify_valve(OUTER)
+    verify_valve(ACTIVE)
+    ent = run("/usr/bin/codesign", "-d", "--entitlements", ":-", ACTIVE,
+              capture_output=True).stdout
+    import plistlib
+    if plistlib.loads(ent).get("com.apple.developer.hid.virtual.device") is not True:
+        raise RuntimeError("Original Steam lacks its expected virtual HID entitlement.")
+    env = dict(os.environ)
+    env.pop("STEAMPLAY_INTEL_PROBE_ONLY", None)
+    for key in ("STEAMPLAY_INTEL_STARTUP_HANDOFF", "STEAMPLAY_INTEL_LIVE_TRIAL",
+                "STEAMPLAY_INTEL_SESSION_UI", "STEAMPLAY_INTEL_RUNTIME_UI",
+                "STEAMPLAY_INTEL_STATE_DIR"):
+        env.pop(key, None)
+    mapping = "%d 250 steamplay-intel-proton" % (0 if args.all_windows else args.appid)
+    existing = env.get("STEAM_COMPAT_TOOL_MAPPINGS", "")
+    if existing and existing != mapping:
+        raise RuntimeError("Existing external compatibility mapping; not overwriting it.")
+    env["STEAM_COMPAT_TOOL_MAPPINGS"] = mapping
+    env["STEAM_EXTRA_COMPAT_TOOLS_PATHS"] = merge_colon(
+        env.get("STEAM_EXTRA_COMPAT_TOOLS_PATHS", ""), str(TOOL.parent))
+    env["DYLD_INSERT_LIBRARIES"] = merge_colon(env.get("DYLD_INSERT_LIBRARIES", ""), str(lib))
+    env["STEAMPLAY_INTEL_PRESERVE_LIB"] = str(lib)
+    env["STEAMPLAY_INTEL_PRESERVE_EXE"] = str(ACTIVE)
+    env["STEAMPLAY_INTEL_PRESERVE_LOG"] = str(STATE / "trial.log")
+    print("INTEL_PRESERVE_VALVE_SIGNATURE_VERIFIED")
+    print("Launching Valve's original executable with mapping:", mapping, flush=True)
+    os.chdir(ACTIVE.parent)
+    os.execve(str(ACTIVE), [str(ACTIVE)], env)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        print("SteamPlay-Intel:", error, file=sys.stderr)
+        sys.exit(1)
