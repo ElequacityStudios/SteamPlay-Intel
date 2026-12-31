@@ -23,6 +23,8 @@
 #include <sys/types.h>
 #include <dirent.h>
 #include <sys/stat.h>
+#include <time.h>
+#include "startup-refresh.h"
 
 #ifndef NP_BUILD_REVISION
 #define NP_BUILD_REVISION "unversioned"
@@ -49,7 +51,9 @@ static mapping_get_fn find_mapping, find_app_tool, original_app_tool;
 typedef uint32_t (*platforms_fn)(void *, uint32_t);
 static platforms_fn valid_platforms;
 static atomic_uint default_log_count;
-static atomic_int startup_refresh_started;
+static atomic_flag startup_refresh_busy = ATOMIC_FLAG_INIT;
+static struct np_startup_refresh startup_refresh;
+static _Thread_local uint32_t refreshing_appid;
 static atomic_int routes_ready;
 static mapping_set_fn set_mapping;
 static const struct mach_header_64 *client;
@@ -155,7 +159,7 @@ static void *default_windows_tool(void *self, uint32_t appid) {
     if (safe_read((uintptr_t)self + 0x810, &initial, 1) && initial <= 1)
         np_intel_gate_prime(self);
     void *resolved = original_app_tool(self, appid);
-    if (resolved || !appid || !valid_platforms || !lookup_tool) return resolved;
+    if (resolved || !appid || !valid_platforms || !lookup_tool || refreshing_appid == appid) return resolved;
     unsigned char enabled = 0;
     if (!safe_read((uintptr_t)self + 0x810, &enabled, 1) || enabled != 1) return NULL;
     char mapping[256] = "";
@@ -274,59 +278,81 @@ static void prime_oslist_entry(void *address, DobbyRegisterContext *ctx) {
     }
 }
 
-/* Re-emit an existing explicit mapping after tool registration, on the same
- * native dispatch thread used by SpecifyCompatTool. Never clear a mapping,
- * invent a selection, overwrite another tool or change its config/priority.
- * Only consider our already-created, default-library game prefixes. */
+/* Replay the exact manual Default -> selected transition, not just a
+ * same-value setter call. Run on the audited WebUI dispatch thread, after
+ * registration, and retry discovery while Steam is loading its mappings.
+ * Only existing explicitly selected, owned game prefixes are candidates.
+ */
+static uint64_t monotonic_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts)) return 0;
+    return (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000;
+}
 static void refresh_startup_mappings(void) {
-    if (atomic_load(&startup_refresh_started) || !atomic_load(&routes_ready)) return;
-    uintptr_t mgr = manager();
-    if (!mgr || !lookup_tool || !find_mapping || !set_mapping ||
-        !named_tool(lookup_tool((void *)mgr, tool_name))) return;
-    if (atomic_exchange(&startup_refresh_started, 1)) return;
-    const char *home = getenv("HOME");
+    if (!atomic_load(&routes_ready) || atomic_flag_test_and_set(&startup_refresh_busy)) return;
+    uint64_t now=monotonic_ms();
+    if (!np_startup_tick(&startup_refresh,now)) goto done;
+    uintptr_t mgr=manager();
+    if (!mgr || !lookup_tool || !find_mapping || !set_mapping || !find_app_tool ||
+        !named_tool(lookup_tool((void *)mgr,tool_name))) goto done;
+    const char *home=getenv("HOME");
     char root[PATH_MAX];
-    if (!home || snprintf(root,sizeof(root),"%s/Library/Application Support/Steam/steamapps/compatdata",home) >= (int)sizeof(root)) return;
-    DIR *dir = opendir(root);
-    if (!dir) return;
-    uint32_t ids[256];
-    size_t count = 0;
+    if (!home || snprintf(root,sizeof(root),"%s/Library/Application Support/Steam/steamapps/compatdata",home) >= (int)sizeof(root)) goto done;
+    DIR *dir=opendir(root);
+    if (!dir) goto done;
+    unsigned refreshed=0, candidates=0;
     struct dirent *ent;
-    while (count < sizeof(ids)/sizeof(ids[0]) && (ent = readdir(dir))) {
-        const char *name = ent->d_name;
+    while ((ent=readdir(dir))) {
+        const char *name=ent->d_name;
         if (!*name || strspn(name,"0123456789") != strlen(name)) continue;
-        char *end = NULL;
-        unsigned long value = strtoul(name,&end,10);
-        if (!end || *end || !value || value > UINT32_MAX) continue;
+        char *end=NULL;
+        unsigned long value=strtoul(name,&end,10);
+        if (!end || *end || !value || value>UINT32_MAX) continue;
+        uint32_t appid=(uint32_t)value;
+        if (np_startup_seen(&startup_refresh,appid)) continue;
         char marker[PATH_MAX];
         struct stat st;
         if (snprintf(marker,sizeof(marker),"%s/%s/.steamplay-intel",root,name) >= (int)sizeof(marker) ||
             lstat(marker,&st) || !S_ISREG(st.st_mode)) continue;
-        FILE *f = fopen(marker,"r");
+        FILE *f=fopen(marker,"r");
         if (!f) continue;
-        char owned[64] = "";
-        int ok = fgets(owned,sizeof(owned),f) && !strcmp(owned,"steamplay-intel-v1\n");
+        char owned[64]="";
+        int owned_ok=fgets(owned,sizeof(owned),f) && !strcmp(owned,"steamplay-intel-v1\n");
         fclose(f);
-        if (ok) ids[count++] = (uint32_t)value;
-    }
-    closedir(dir);
-    unsigned refreshed = 0;
-    for (size_t i=0; i<count; ++i) {
+        if (!owned_ok) continue;
+        ++candidates;
         struct { uintptr_t name, config; uint32_t priority; } entry;
-        void *mapping = find_mapping((void *)mgr, ids[i]);
-        char name[256], config[512] = "";
+        void *mapping=find_mapping((void *)mgr,appid);
+        char selected[256], config[512]="";
         if (!mapping || !safe_read((uintptr_t)mapping,&entry,sizeof(entry)) ||
-            !read_cstring(entry.name,name,sizeof(name)) || strcmp(name,tool_name) ||
-            (entry.config && !read_cstring(entry.config,config,sizeof(config)))) continue;
-        if (entry.priority != 250) continue; /* only explicit per-game choices */
-        set_mapping((void *)mgr,ids[i],tool_name,config,entry.priority);
+            !read_cstring(entry.name,selected,sizeof(selected)) || strcmp(selected,tool_name) ||
+            (entry.config && !read_cstring(entry.config,config,sizeof(config))) ||
+            entry.priority!=250) continue;
+        if (!np_startup_record(&startup_refresh,appid)) break;
+        // The resolver's automatic Windows default must not mask this
+        // temporary clear within the setter's own synchronous call chain.
+        refreshing_appid=appid;
+        set_mapping((void *)mgr,appid,"","",entry.priority);
+        char cleared[256];
+        int clear_ok=selected_mapping(mgr,appid,cleared,sizeof(cleared)) && !*cleared;
+        set_mapping((void *)mgr,appid,tool_name,config,entry.priority);
+        refreshing_appid=0;
         char actual[256];
-        int ok = selected_mapping(mgr,ids[i],actual,sizeof(actual)) && !strcmp(actual,tool_name);
-        int active = find_app_tool && named_tool(find_app_tool((void *)mgr,ids[i]));
-        NP_LOG("INTEL_LIVE_STARTUP_MAPPING appid=%u selected=%d active=%d",ids[i],ok,active);
+        int ok=selected_mapping(mgr,appid,actual,sizeof(actual)) && !strcmp(actual,tool_name);
+        if (!ok) {
+            // Best-effort restore if Steam did not retain the mapping.
+            set_mapping((void *)mgr,appid,tool_name,config,entry.priority);
+            ok=selected_mapping(mgr,appid,actual,sizeof(actual)) && !strcmp(actual,tool_name);
+        }
+        int active=named_tool(find_app_tool((void *)mgr,appid));
+        NP_LOG("INTEL_LIVE_STARTUP_REPLAY appid=%u cleared=%d selected=%d active=%d",appid,clear_ok,ok,active);
+        if (!ok) NP_ERR("INTEL_LIVE_STARTUP_RESTORE_FAILED appid=%u",appid);
         if (ok) ++refreshed;
     }
-    NP_LOG("INTEL_LIVE_STARTUP_REFRESH_DONE count=%u",refreshed);
+    closedir(dir);
+    NP_LOG("INTEL_LIVE_STARTUP_REFRESH_DONE count=%u pending_candidates=%u",refreshed,candidates);
+done:
+    atomic_flag_clear(&startup_refresh_busy);
 }
 
 static void install_service(void *address, DobbyRegisterContext *ctx) {

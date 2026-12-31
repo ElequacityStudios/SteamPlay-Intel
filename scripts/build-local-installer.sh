@@ -62,6 +62,9 @@ clang -arch x86_64 -O2 -Iintel tests/intel-request-string.c -o "$work/request-st
 "$work/request-string-fixture"
 clang -arch x86_64 -O2 -Iintel tests/intel-default-tool.c -o "$work/default-tool-fixture"
 "$work/default-tool-fixture"
+clang -arch x86_64 -O2 -Iintel tests/intel-startup-refresh.c -o "$work/startup-refresh-fixture"
+"$work/startup-refresh-fixture"
+python3 scripts/test-current-intel-ui.py
 python3 tests/test-app-update.py
 echo "Building native SwiftUI installer..."
 app="$work/SteamPlay-Intel.app"
